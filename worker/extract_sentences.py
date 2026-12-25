@@ -173,8 +173,8 @@ def _extract_raw_words_from_json(data: Any, vocab_cache_path: Path) -> list[str]
 
 
 def load_vocab(
-    db_url: str | None,
-    vocab_cache_path: Path | None,
+    db_url: str | None = None,
+    vocab_cache_path: Path | None = None,
     refresh_cache: bool = False,
 ) -> dict[str, str]:
     target_cache = vocab_cache_path or DEFAULT_VOCAB_PATH

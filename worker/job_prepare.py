@@ -175,7 +175,7 @@ def main() -> int:
         if "config/vocab.json" not in vocab_objs:
             raise RuntimeError("Missing config/vocab.json in private R2 bucket. Run local sync_vocab.py first.")
         r2_get_file(client, priv_bucket, "config/vocab.json", vocab_local)
-        vocab_map = load_vocab(vocab_cache_path=vocab_local)
+        vocab_map = load_vocab(db_url=None, vocab_cache_path=vocab_local)
         nlp = load_spacy_nlp(spacy_model)
 
         extracted_bids: set[str] = set()
