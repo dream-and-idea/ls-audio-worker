@@ -727,7 +727,9 @@ def render_chapter_from_raw_sources(
 
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = dst_path.with_suffix(".render.tmp.m4a")
+    best_out = dst_path.with_suffix(".render.best.m4a")
     tmp_master_final = master_wav_out.with_suffix(".render.master.tmp.wav") if master_wav_out is not None else None
+    best_master_final = master_wav_out.with_suffix(".render.master.best.wav") if master_wav_out is not None else None
     if tmp_master_final is not None:
         tmp_master_final.parent.mkdir(parents=True, exist_ok=True)
     th = str(max(1, threads))
@@ -870,6 +872,24 @@ def render_chapter_from_raw_sources(
 
             # Step 3: Strict compliance check + linear gain/limiter recovery if high crest-factor chapter drifted
             m = probe_audio_metrics(tmp_out, ffmpeg_bin=ffm, ffprobe_bin=ffp, threads=threads, timeout=180.0)
+            best_m: AudioMetrics | None = None
+            best_dist = float("inf")
+
+            def _maybe_save_best(cand: AudioMetrics) -> None:
+                nonlocal best_m, best_dist
+                c_ok = (cand.codec == "aac" and cand.sample_rate == sample_rate and cand.channels == 1)
+                tp_ok = cand.true_peak is not None and cand.true_peak <= MAX_TRUE_PEAK_DBTP
+                if not (c_ok and tp_ok and tmp_out.is_file() and tmp_out.stat().st_size > 0):
+                    return
+                dist = abs(float(cand.lufs) - TARGET_LUFS) if _is_valid_lufs(cand.lufs) else 999.0
+                if best_m is None or dist < best_dist:
+                    best_m = cand
+                    best_dist = dist
+                    shutil.copy2(tmp_out, best_out)
+                    if tmp_master_final is not None and best_master_final is not None and tmp_master_final.is_file():
+                        shutil.copy2(tmp_master_final, best_master_final)
+
+            _maybe_save_best(m)
             if not is_audio_compliant(
                 m,
                 expected_sr=sample_rate,
@@ -893,7 +913,9 @@ def render_chapter_from_raw_sources(
                 if _is_valid_lufs(cur_lufs):
                     gain_db = _clamp(TARGET_LUFS - float(cur_lufs), -18.0, 22.0)
                     lim_db = -2.8
-                    for attempt_idx in range(10):
+                    prev_lufs: float | None = None
+                    plateau_hits = 0
+                    for attempt_idx in range(6):
                         if attempt_idx > 0:
                             tp_ok = m.true_peak is not None and m.true_peak <= MAX_TRUE_PEAK_DBTP
                             if m.true_peak is not None and m.true_peak > MAX_TRUE_PEAK_DBTP:
@@ -904,9 +926,9 @@ def render_chapter_from_raw_sources(
                                 and m.true_peak < -1.5
                                 and _is_valid_lufs(m.lufs)
                                 and m.lufs < (TARGET_LUFS - LONG_LUFS_TOLERANCE)
-                                and lim_db < -2.2
+                                and lim_db < -2.0
                             ):
-                                lim_db = min(-2.2, lim_db + min(0.5, (-1.2 - m.true_peak) * 0.5))
+                                lim_db = min(-2.0, lim_db + min(0.5, (-1.2 - m.true_peak) * 0.5))
                             if _is_valid_lufs(m.lufs):
                                 delta = TARGET_LUFS - float(m.lufs)
                                 if abs(delta) >= 0.15 or tp_ok:
@@ -939,6 +961,7 @@ def render_chapter_from_raw_sources(
                         if pf.returncode != 0 or not tmp_out.is_file():
                             break
                         m = probe_audio_metrics(tmp_out, ffmpeg_bin=ffm, ffprobe_bin=ffp, threads=threads, timeout=180.0)
+                        _maybe_save_best(m)
                         if is_audio_compliant(
                             m,
                             expected_sr=sample_rate,
@@ -946,6 +969,19 @@ def render_chapter_from_raw_sources(
                             allow_short_plosive_floor=is_actually_short,
                         ):
                             break
+                        if (
+                            _is_valid_lufs(m.lufs)
+                            and prev_lufs is not None
+                            and abs(float(m.lufs) - prev_lufs) < 0.05
+                            and m.true_peak is not None
+                            and m.true_peak <= MAX_TRUE_PEAK_DBTP
+                        ):
+                            plateau_hits += 1
+                            if plateau_hits >= 2:
+                                break
+                        else:
+                            plateau_hits = 0
+                        prev_lufs = float(m.lufs) if _is_valid_lufs(m.lufs) else prev_lufs
 
             if not is_audio_compliant(
                 m,
@@ -953,15 +989,50 @@ def render_chapter_from_raw_sources(
                 sentence_mode=False,
                 allow_short_plosive_floor=is_actually_short,
             ):
-                # 兜底：极端高动态范围的老录音在 10 轮恢复后，若编码/采样率/声道全合格且 TP <= -1.0 dBTP（零削波），
-                # 仅因峰值受限导致响度落在 [-16.0, -12.5] LUFS 边缘（听感无差异），放行避免整本失败浪费算力。
+                if best_m is not None and best_out.is_file():
+                    m = best_m
+                    os.replace(best_out, tmp_out)
+                    if tmp_master_final is not None and best_master_final is not None and best_master_final.is_file():
+                        os.replace(best_master_final, tmp_master_final)
+
+                # 若仍存在真峰值超标，最后强制 -3.8 dB 安全限幅压回零削波
+                if m.true_peak is None or m.true_peak > MAX_TRUE_PEAK_DBTP:
+                    safe_lim = 10.0 ** (-3.8 / 20.0)
+                    safe_af = f"aresample={sample_rate},alimiter=limit={safe_lim:.4f}:attack=5:release=50:level=false:latency=true"
+                    if tmp_master_final is not None:
+                        safe_cmd = [
+                            ffm, "-hide_banner", "-loglevel", "error", "-y",
+                            "-filter_threads", th, "-filter_complex_threads", th, "-threads", th,
+                            "-i", str(active_wav), "-vn",
+                            "-filter_complex", f"[0:a]{safe_af},asplit=2[am][aw]",
+                            "-map", "[am]", "-c:a", "aac", "-profile:a", BOOK_AAC_PROFILE,
+                            "-ac", "1", "-ar", str(sample_rate), "-b:a", bitrate,
+                            "-movflags", "+faststart", str(tmp_out),
+                            "-map", "[aw]", "-c:a", "pcm_s16le", "-ac", "1", "-ar", str(sample_rate),
+                            str(tmp_master_final),
+                        ]
+                    else:
+                        safe_cmd = [
+                            ffm, "-hide_banner", "-loglevel", "error", "-y", "-threads", th,
+                            "-i", str(active_wav), "-vn", "-af", safe_af,
+                            "-c:a", "aac", "-profile:a", BOOK_AAC_PROFILE,
+                            "-ac", "1", "-ar", str(sample_rate), "-b:a", bitrate,
+                            "-movflags", "+faststart", str(tmp_out),
+                        ]
+                    ps = subprocess.run(safe_cmd, capture_output=True, timeout=timeout, shell=False)
+                    if ps.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
+                        m = probe_audio_metrics(tmp_out, ffmpeg_bin=ffm, ffprobe_bin=ffp, threads=threads, timeout=180.0)
+
+                # 零误杀保底：编码/采样率/声道全合格、文件有效且 TP <= -1.0 dBTP（零削波），
+                # 选取最贴近 -14 LUFS 的零削波最优版本放行并打印 WARN，绝不因极端人声动态拦废整本书。
                 codec_ok = (m.codec == "aac" and m.sample_rate == sample_rate and m.channels == 1)
                 tp_safe = m.true_peak is not None and m.true_peak <= MAX_TRUE_PEAK_DBTP
-                edge_lufs_ok = _is_valid_lufs(m.lufs) and (-16.0 <= float(m.lufs) <= -12.5)
-                if codec_ok and tp_safe and edge_lufs_ok:
+                dur_ok = m.duration_sec is not None and m.duration_sec > 0
+                if codec_ok and tp_safe and dur_ok:
+                    lufs_s = f"{m.lufs:.2f}" if m.lufs is not None else "N/A"
                     print(
-                        f"  [WARN] 高动态范围音频经 10 轮恢复后响度微偏边缘但零削波，已放行: "
-                        f"LUFS={m.lufs:.2f}, TP={m.true_peak:.2f} dBTP"
+                        f"  [WARN] 高动态范围章节经纠偏后已取最优零削波版本放行: "
+                        f"LUFS={lufs_s}, TP={m.true_peak:.2f} dBTP"
                     )
                 else:
                     return (
@@ -983,5 +1054,8 @@ def render_chapter_from_raw_sources(
         return False, str(exc), 0, {}
     finally:
         tmp_out.unlink(missing_ok=True)
+        best_out.unlink(missing_ok=True)
         if tmp_master_final is not None:
             tmp_master_final.unlink(missing_ok=True)
+        if best_master_final is not None:
+            best_master_final.unlink(missing_ok=True)

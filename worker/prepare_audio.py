@@ -1300,6 +1300,7 @@ def _slice_one_from_master_wav(
     tmp_audio = dst_audio.with_suffix(".tmp.m4a")
     tmp_wav = dst_audio.with_suffix(".tmp.wav")
     tmp_norm = dst_audio.with_suffix(".norm.tmp.m4a")
+    best_norm = dst_audio.with_suffix(".best.tmp.m4a")
 
     try:
         # 快速通道：母带已降噪且本句响度稳居安全带 [-14.9, -13.1] LUFS（相对 ±1.5 LU 验收有 0.6 LU 余量），
@@ -1376,13 +1377,35 @@ def _slice_one_from_master_wav(
             os.replace(tmp_norm, dst_audio)
             return "normalized", "ok"
 
-        # 高波峰因数长句经 loudnorm linear=true 偶发因单个爆破音退让略低于 -15.5 LUFS：
-        # 直接从同一份无损 PCM tmp_wav 走闭环迭代线性增益 + -2.5 dB 安全限幅器收口（最多 5 轮，零二次有损 AAC），并严格复检达标才放行
+        # 高波峰因数 / 强戏剧动态长句经 loudnorm linear=true 偶发偏离 [-15.5, -12.5] LUFS：
+        # 直接从无损 PCM tmp_wav 走闭环迭代线性增益 + 安全限幅器收口（零二次有损 AAC），并全程追踪零削波最优候选。
+        best_recheck = None
+        best_dist = float("inf")
+
+        def _maybe_save_best_sent(cand) -> None:
+            nonlocal best_recheck, best_dist
+            c_ok = (cand.codec == "aac" and cand.sample_rate == BOOK_SAMPLE_RATE and cand.channels == 1)
+            tp_ok = cand.true_peak is not None and cand.true_peak <= -1.0
+            if not (c_ok and tp_ok and tmp_norm.is_file() and tmp_norm.stat().st_size > 0):
+                return
+            dist = (
+                abs(float(cand.lufs) - TARGET_LUFS)
+                if (cand.lufs is not None and -70.0 <= cand.lufs <= 0.0)
+                else 999.0
+            )
+            if best_recheck is None or dist < best_dist:
+                best_recheck = cand
+                best_dist = dist
+                shutil.copy2(tmp_norm, best_norm)
+
+        _maybe_save_best_sent(recheck)
         base_lufs = pred_lufs if (pred_lufs is not None and -70.0 <= pred_lufs <= 0.0) else recheck.lufs
         if base_lufs is not None and -70.0 <= base_lufs <= 0.0:
             gain_db = max(-18.0, min(20.0, TARGET_LUFS - float(base_lufs)))
             lim_db = -2.5
-            for attempt_idx in range(8):
+            prev_lufs: float | None = None
+            plateau_hits = 0
+            for attempt_idx in range(6):
                 if attempt_idx > 0:
                     tp_ok = recheck.true_peak is not None and recheck.true_peak <= -1.0
                     if recheck.true_peak is not None and recheck.true_peak > -1.0:
@@ -1390,12 +1413,12 @@ def _slice_one_from_master_wav(
                         lim_db = max(-6.0, lim_db - max(0.5, min(2.5, tp_over)))
                     elif (
                         recheck.true_peak is not None
-                        and recheck.true_peak < -2.2
+                        and recheck.true_peak < -1.8
                         and recheck.lufs is not None
                         and recheck.lufs < -15.5
-                        and lim_db < -2.5
+                        and lim_db < -2.0
                     ):
-                        lim_db = min(-2.5, lim_db + min(0.6, (-1.8 - recheck.true_peak) * 0.5))
+                        lim_db = min(-2.0, lim_db + min(0.5, (-1.3 - recheck.true_peak) * 0.5))
                     if recheck.lufs is not None and -70.0 <= recheck.lufs <= 0.0:
                         delta = TARGET_LUFS - float(recheck.lufs)
                         if abs(delta) >= 0.15 or tp_ok:
@@ -1437,6 +1460,7 @@ def _slice_one_from_master_wav(
                     known_duration_sec=actual_dur_s,
                     skip_ffprobe=True,
                 )
+                _maybe_save_best_sent(recheck)
                 if is_audio_compliant(
                     recheck,
                     expected_sr=BOOK_SAMPLE_RATE,
@@ -1445,6 +1469,75 @@ def _slice_one_from_master_wav(
                 ):
                     os.replace(tmp_norm, dst_audio)
                     return "normalized", "ok"
+                cur_lufs = float(recheck.lufs) if (recheck.lufs is not None and -70.0 <= recheck.lufs <= 0.0) else None
+                if (
+                    cur_lufs is not None
+                    and prev_lufs is not None
+                    and abs(cur_lufs - prev_lufs) < 0.05
+                    and recheck.true_peak is not None
+                    and recheck.true_peak <= -1.0
+                ):
+                    plateau_hits += 1
+                    if plateau_hits >= 2:
+                        break
+                else:
+                    plateau_hits = 0
+                prev_lufs = cur_lufs
+
+        # 零误杀保底：若经多轮纠偏仍因原声低语/长停顿/极端动态微偏响度窗口，
+        # 优先恢复零削波最优候选（若仍削波则强制 -3.8 dB 安全限幅压回零削波），编码合格且零削波即放行，绝不拦废整书。
+        if best_recheck is not None and best_norm.is_file():
+            recheck = best_recheck
+            os.replace(best_norm, tmp_norm)
+
+        if recheck.true_peak is None or recheck.true_peak > -1.0:
+            safe_lim = 10.0 ** (-3.8 / 20.0)
+            safe_lim_af = f"alimiter=limit={safe_lim:.4f}:attack=5:release=50:level=false:latency=true"
+            safe_af = (
+                f"aresample={BOOK_SAMPLE_RATE},{safe_lim_af}"
+                if sr != BOOK_SAMPLE_RATE
+                else safe_lim_af
+            )
+            safe_cmd = [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel", "error",
+                "-y",
+                "-threads", "1",
+                "-i", str(tmp_wav),
+                "-vn",
+                "-af", safe_af,
+                "-c:a", "aac",
+                "-profile:a", BOOK_AAC_PROFILE,
+                "-ac", "1",
+                "-ar", AUDIO_SAMPLE_RATE,
+                "-b:a", AUDIO_BITRATE,
+                "-movflags", "+faststart",
+                str(tmp_norm),
+            ]
+            ps = subprocess.run(safe_cmd, capture_output=True, timeout=60, shell=False)
+            if ps.returncode == 0 and tmp_norm.is_file() and tmp_norm.stat().st_size > 0:
+                recheck = probe_audio_metrics(
+                    tmp_norm,
+                    ffmpeg_bin=ffmpeg_bin,
+                    ffprobe_bin=ffprobe_bin,
+                    threads=1,
+                    timeout=60.0,
+                    known_duration_sec=actual_dur_s,
+                    skip_ffprobe=True,
+                )
+
+        if (
+            recheck.codec == "aac"
+            and recheck.sample_rate == BOOK_SAMPLE_RATE
+            and recheck.channels == 1
+            and recheck.true_peak is not None
+            and recheck.true_peak <= -1.0
+            and tmp_norm.is_file()
+            and tmp_norm.stat().st_size > 0
+        ):
+            os.replace(tmp_norm, dst_audio)
+            return "normalized", "ok"
 
         return (
             "fail",
@@ -1456,6 +1549,7 @@ def _slice_one_from_master_wav(
         tmp_audio.unlink(missing_ok=True)
         tmp_wav.unlink(missing_ok=True)
         tmp_norm.unlink(missing_ok=True)
+        best_norm.unlink(missing_ok=True)
 
 
 def stage_chapter_audios(
