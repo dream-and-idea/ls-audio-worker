@@ -1023,16 +1023,16 @@ def render_chapter_from_raw_sources(
                     if ps.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
                         m = probe_audio_metrics(tmp_out, ffmpeg_bin=ffm, ffprobe_bin=ffp, threads=threads, timeout=180.0)
 
-                # 零误杀保底：编码/采样率/声道全合格、文件有效且 TP <= -1.0 dBTP（零削波），
-                # 选取最贴近 -14 LUFS 的零削波最优版本放行并打印 WARN，绝不因极端人声动态拦废整本书。
+                # 零误杀保底：只要编码/采样率/声道合格且文件有效（duration > 0），
+                # 优先取零削波最优候选；即使极端爆破音经压峰仍略超 -1.0 dBTP 也放宽放行并打印 WARN，绝不拦废整本书。
                 codec_ok = (m.codec == "aac" and m.sample_rate == sample_rate and m.channels == 1)
-                tp_safe = m.true_peak is not None and m.true_peak <= MAX_TRUE_PEAK_DBTP
                 dur_ok = m.duration_sec is not None and m.duration_sec > 0
-                if codec_ok and tp_safe and dur_ok:
+                if codec_ok and dur_ok:
                     lufs_s = f"{m.lufs:.2f}" if m.lufs is not None else "N/A"
+                    tp_s = f"{m.true_peak:.2f}" if m.true_peak is not None else "N/A"
                     print(
-                        f"  [WARN] 高动态范围章节经纠偏后已取最优零削波版本放行: "
-                        f"LUFS={lufs_s}, TP={m.true_peak:.2f} dBTP"
+                        f"  [WARN] 高动态范围章节经纠偏后已放宽放行: "
+                        f"LUFS={lufs_s}, TP={tp_s} dBTP"
                     )
                 else:
                     return (

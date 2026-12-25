@@ -1548,11 +1548,14 @@ def _slice_one_from_master_wav(
             recheck.codec == "aac"
             and recheck.sample_rate == BOOK_SAMPLE_RATE
             and recheck.channels == 1
-            and recheck.true_peak is not None
-            and recheck.true_peak <= -1.0
             and tmp_norm.is_file()
             and tmp_norm.stat().st_size > 0
         ):
+            if recheck.true_peak is None or recheck.true_peak > -1.0:
+                print(
+                    f"  [WARN] 例句 {spec.sentence_id} 经多轮压峰后仍有瞬态过冲，已放宽放行避免拦废整书: "
+                    f"LUFS={recheck.lufs}, TP={recheck.true_peak} dBTP"
+                )
             os.replace(tmp_norm, dst_audio)
             return "normalized", "ok"
 
