@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Stage 2 (process-audio): 1 runner = 1 book_id__vN (4 vCPU full saturation + /dev/shm + adaptive denoise).
 
-Atomic guarantee:
-  - Renders & validates ALL chapters + ALL sentences in local fast scratch (/dev/shm with SSD fallback).
-  - ONLY after 100% pass does it upload .m4a files (16 threads) to public static bucket (static R2 bucket)
-    and write clamped final JSONs + book_result.json to private bucket pending/{job_id}/results/{book_key}/.
-  - On ANY failure, writes book_result.json with status='failed' and exact error without polluting static R2 bucket.
+Canonical outputs:
+  - Static R2 bucket (ls-intl-static, PUBLIC):
+      * book_audio/{book_id}/{version}/{md5}.m4a
+      * book_sentence_audio/{book_id}/{version}/{md5}.m4a
+      (NOTE: .timeline.json is NEVER uploaded to public static R2 to protect GPU alignment assets!)
+  - Private R2 staging (staging/{job_id}/results/{book_key}/ -> archived to ls-intl-pipeline/books/{book_id}/audio_versions/{version}/):
+      * book_result.json
+      * timelines/{chapter_id}.timeline.json  (served via LS_INTL encrypted auth API only)
+      * book_json/ (clamped full book JSONs; aggregate splits pure text + per-version gpu_cache)
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from worker.audio_standard import pick_scratch_root
 from worker.common import (
     discover_book_dirs,
     get_media_md5_salt,
@@ -39,23 +44,15 @@ from worker.r2_io import (
     get_static_bucket,
     r2_download_prefix,
     r2_get_file,
-    r2_put_file,
+    r2_get_json,
+    r2_put_json,
     r2_upload_directory,
     r2_upload_media_map,
 )
 
 
 def _write_result(client, priv_bucket: str, job_id: str, book_key: str, payload: dict[str, Any]) -> None:
-    with tempfile.TemporaryDirectory(prefix="gha_res_") as td_s:
-        p = Path(td_s) / "book_result.json"
-        write_compact_json(p, payload)
-        r2_put_file(
-            client,
-            priv_bucket,
-            f"pending/{job_id}/results/{book_key}/book_result.json",
-            p,
-            content_type="application/json; charset=utf-8",
-        )
+    r2_put_json(client, priv_bucket, f"staging/{job_id}/results/{book_key}/book_result.json", payload)
 
 
 def _find_target_book_dir(extract_dir: Path, book_id: str, audio_version: str, dir_name: str) -> Path:
@@ -73,6 +70,96 @@ def _find_target_book_dir(extract_dir: Path, book_id: str, audio_version: str, d
     raise FileNotFoundError(f"Book directory not found for {book_id}__{audio_version} (dir={dir_name})")
 
 
+def _build_compact_timeline_json(
+    book_id: str,
+    chapter_id: str,
+    audio_version: str,
+    ch_data: dict[str, Any],
+) -> dict[str, Any]:
+    """Build pure compact timing JSON strictly matching LS_INTL docs/图书多版本音频与私有桶规范.md §4.2."""
+    p_map: dict[str, list[int]] = {}
+    s_map: dict[str, dict[str, Any]] = {}
+    for p in ch_data.get("paragraphs") or []:
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("paragraph_id") or "").strip()
+        ps, pe = p.get("start_ms"), p.get("end_ms")
+        if pid and isinstance(ps, int) and isinstance(pe, int):
+            p_map[pid] = [ps, pe]
+        for s in p.get("sentences") or []:
+            if not isinstance(s, dict):
+                continue
+            sid = str(s.get("sentence_id") or "").strip()
+            ss, se = s.get("start_ms"), s.get("end_ms")
+            if not sid or not isinstance(ss, int) or not isinstance(se, int):
+                continue
+            words_compact: list[list[Any]] = []
+            for w in s.get("words") or []:
+                if not isinstance(w, dict):
+                    continue
+                ws, we, wt = w.get("s"), w.get("e"), w.get("t")
+                if isinstance(ws, int) and isinstance(we, int) and isinstance(wt, str):
+                    words_compact.append([ws, we, wt])
+            s_map[sid] = {"r": [ss, se], "w": words_compact}
+    return {
+        "v": 1,
+        "book_id": book_id,
+        "chapter_id": chapter_id,
+        "audio_version": audio_version,
+        "duration_ms": int(ch_data.get("duration_ms") or 0),
+        "p": p_map,
+        "s": s_map,
+    }
+
+
+def _export_book_timelines(
+    book_dir: Path,
+    book_id: str,
+    audio_version: str,
+    out_timeline_dir: Path,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Generate .timeline.json for every chapter/extra with duration_ms > 0 (PRIVATE bucket only).
+
+    Returns:
+      - timeline_count: number of generated timeline JSON files
+      - chapter_manifest_rows: [{"chapter_id", "duration_ms", "has_timeline", "has_sentence_audio"}, ...]
+    """
+    meta = read_book_meta(book_dir)
+    out_timeline_dir.mkdir(parents=True, exist_ok=True)
+    timeline_count = 0
+    manifest_rows: list[dict[str, Any]] = []
+
+    sections = [("chapter", c) for c in (meta.get("chapters") or [])]
+    sections += [("extra", e) for e in (meta.get("extras") or [])]
+    for sec_type, item in sections:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("chapter_id") if sec_type == "chapter" else item.get("extra_id") or "").strip()
+        rel = str(item.get("json_file") or "").strip()
+        if not cid or not rel:
+            continue
+        jp = book_dir / Path(*rel.replace("\\", "/").split("/"))
+        dur_ms = int(item.get("duration_ms") or 0)
+        has_timeline = False
+        if jp.is_file() and dur_ms > 0:
+            ch_data = json.loads(jp.read_text(encoding="utf-8"))
+            real_dur = int(ch_data.get("duration_ms") or dur_ms)
+            dur_ms = real_dur
+            if real_dur > 0:
+                tl_payload = _build_compact_timeline_json(book_id, cid, audio_version, ch_data)
+                tl_path = out_timeline_dir / f"{cid}.timeline.json"
+                write_compact_json(tl_path, tl_payload)
+                timeline_count += 1
+                has_timeline = True
+        manifest_rows.append({
+            "chapter_id": cid,
+            "duration_ms": dur_ms,
+            "has_timeline": has_timeline,
+            "has_sentence_audio": (sec_type == "chapter" and dur_ms > 0),
+        })
+    return timeline_count, manifest_rows
+
+
 def main() -> int:
     t0 = time.monotonic()
     job_id = os.environ["JOB_ID"].strip()
@@ -81,7 +168,7 @@ def main() -> int:
     book_key = os.environ.get("BOOK_KEY", f"{book_id}__{audio_version}").strip()
     dir_name = os.environ.get("DIR_NAME", "").strip()
     overwrite_audio = os.environ.get("OVERWRITE_AUDIO", "false").strip().lower() == "true"
-    source_prefix = os.environ.get("SOURCE_PREFIX", f"pending/{job_id}/kaggle_raw/").strip()
+    source_prefix = os.environ.get("SOURCE_PREFIX", f"staging/{job_id}/kaggle_raw/").strip()
 
     workers = int(os.getenv("AUDIO_WORKERS", str(max(1, os.cpu_count() or 4))))
     salt = get_media_md5_salt()
@@ -89,26 +176,26 @@ def main() -> int:
     priv_bucket = get_private_bucket()
     static_bucket = get_static_bucket()
 
-    shm = Path("/dev/shm")
-    shm_free_mb = (shutil.disk_usage(shm).free / (1024 * 1024)) if shm.is_dir() else 0.0
+    scratch = pick_scratch_root(min_free_bytes=2_500_000_000)
+    shm_free_mb = (shutil.disk_usage(scratch).free / (1024 * 1024))
     print(
         f"[START] job={job_id} book={book_key} workers={workers} overwrite={overwrite_audio} "
-        f"/dev/shm_free={shm_free_mb:.0f}MB"
+        f"scratch={scratch} free={shm_free_mb:.0f}MB"
     )
 
     try:
-        with tempfile.TemporaryDirectory(prefix=f"gha_work_{book_key}_") as td_s:
+        with tempfile.TemporaryDirectory(prefix=f"gha_work_{book_key}_", dir=str(scratch)) as td_s:
             td = Path(td_s)
             raw_dir = td / "raw"
             extract_dir = td / "extracted"
             media_dir = td / "r2_media"
+            timeline_dir = td / "timelines"
             media_dir.mkdir(parents=True, exist_ok=True)
 
-            # 1. Download raw bundle from private bucket (or archive on rerun)
+            # 1. Download raw bundle from private staging
             downloaded = r2_download_prefix(client, priv_bucket, source_prefix, raw_dir, workers=8)
             if not downloaded:
-                alt = f"archive/kaggle_raw/{job_id}/"
-                downloaded = r2_download_prefix(client, priv_bucket, alt, raw_dir, workers=8)
+                raise RuntimeError(f"No ZIP bundle found under {source_prefix}")
             zips = sorted(raw_dir.glob("*.zip"))
             if not zips:
                 raise RuntimeError(f"No ZIP bundle found under {source_prefix}")
@@ -117,12 +204,21 @@ def main() -> int:
 
             target_dir = _find_target_book_dir(extract_dir, book_id, audio_version, dir_name)
 
+            # Load optional audio attribution metadata from job_plan.json
+            audio_meta: dict[str, Any] = {}
+            try:
+                plan = r2_get_json(client, priv_bucket, f"staging/{job_id}/job_plan.json")
+                if isinstance(plan, dict):
+                    audio_meta = dict((plan.get("audio_meta_by_key") or {}).get(book_key) or {})
+            except Exception:
+                pass
+
             # 2. Download deduplicated word_book_sentences JSON
             sent_json = td / f"{book_id}_word_book_sentences.json"
             r2_get_file(
                 client,
                 priv_bucket,
-                f"pending/{job_id}/word_book_sentences/{sent_json.name}",
+                f"staging/{job_id}/word_book_sentences/{sent_json.name}",
                 sent_json,
             )
 
@@ -153,7 +249,12 @@ def main() -> int:
             if sent_res.failed > 0:
                 raise RuntimeError(f"Failed {sent_res.failed} sentence slice(s): {sent_res.errors[:5]}")
 
-            # Collect all produced .m4a files
+            # 4.5 Build compact pure-timing .timeline.json files (stored EXCLUSIVELY in private bucket)
+            timelines_count, chapter_manifest_rows = _export_book_timelines(
+                target_dir, book_id, audio_version, timeline_dir
+            )
+
+            # Collect produced .m4a files ONLY (never upload .timeline.json to public static bucket)
             upload_items: list[tuple[str, Path, str]] = []
             for p in sorted(media_dir.rglob("*.m4a")):
                 rel_key = p.relative_to(media_dir).as_posix()
@@ -162,7 +263,7 @@ def main() -> int:
             if not upload_items:
                 raise RuntimeError("No .m4a files generated for upload")
 
-            # 5. 16-thread upload to public static bucket (CDN purge ONLY if overwrite actually replaced existing objects)
+            # 5. 16-thread upload to public static bucket (CDN purge ONLY if overwrite replaced existing objects)
             t_up = time.monotonic()
             up_new, up_ovw, up_skip, _ = r2_upload_media_map(
                 client,
@@ -173,18 +274,27 @@ def main() -> int:
                 purge_cdn=True,
             )
             up_sec = round(time.monotonic() - t_up, 2)
-            print(f"[R2] {book_key}: new={up_new} overwritten={up_ovw} skipped={up_skip} ({up_sec:.1f}s)")
+            print(f"[R2] {book_key}: new={up_new} overwritten={up_ovw} skipped={up_skip} timelines_private={timelines_count} ({up_sec:.1f}s)")
 
-            # 6. Upload clamped final book JSONs to private bucket pending/{job_id}/results/{book_key}/book_json/
+            # 6. Upload timelines + clamped final book JSONs (including cache/) to private staging
+            if timeline_dir.is_dir():
+                r2_upload_directory(
+                    client,
+                    priv_bucket,
+                    timeline_dir,
+                    f"staging/{job_id}/results/{book_key}/timelines",
+                    workers=16,
+                )
             r2_upload_directory(
                 client,
                 priv_bucket,
                 target_dir,
-                f"pending/{job_id}/results/{book_key}/book_json",
+                f"staging/{job_id}/results/{book_key}/book_json",
                 workers=16,
             )
 
             meta = read_book_meta(target_dir)
+            total_dur_ms = int(sum(int(c.get("duration_ms") or 0) for c in chapter_manifest_rows))
             payload: dict[str, Any] = {
                 "book_id": book_id,
                 "audio_version": audio_version,
@@ -198,6 +308,10 @@ def main() -> int:
                 "sentences_sliced": sent_res.sliced_ok,
                 "sentences_repaired": sent_res.normalized_ok,
                 "sentences_total": sent_res.total_unique,
+                "timelines_archived": timelines_count,
+                "total_duration_ms": total_dur_ms,
+                "chapter_manifest_rows": chapter_manifest_rows,
+                "audio_meta": audio_meta,
                 "uploaded_new": up_new,
                 "uploaded_overwritten": up_ovw,
                 "uploaded_skipped": up_skip,

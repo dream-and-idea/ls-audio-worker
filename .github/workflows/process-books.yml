@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       job_id:
-        description: "Job ID stored in private R2 (pending/<job_id>/ or archive/kaggle_raw/<job_id>/)"
+        description: "Job ID stored in private R2 (staging/<job_id>/)"
         required: true
         type: string
       book_filter:
@@ -85,6 +85,9 @@ jobs:
     timeout-minutes: 45
     container:
       image: ghcr.io/${{ github.repository_owner }}/ls-audio-worker:latest
+    env:
+      BACKEND_WEBHOOK_URL: ${{ secrets.BACKEND_WEBHOOK_URL }}
+      BOOK_IMPORT_TOKEN: ${{ secrets.BOOK_IMPORT_TOKEN }}
     steps:
-      - name: Aggregate results, transfer covers, package _books.zip, archive permanently
+      - name: Aggregate canonical archive, covers, import_manifest, ZIP, optional webhook
         run: python -u /app/worker/job_aggregate.py

@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Stage 1 (prepare): verify Kaggle raw JSON sha256, deduplicate spaCy sentence extraction, emit LPT matrix.
 
-Runs once per batch on 1 GitHub Actions runner:
-  1. Downloads pending/{job_id}/kaggle_raw/ (falls back to archive/kaggle_raw/{job_id}/ for reruns)
-  2. Verifies manifest.json sha256 checksums
-  3. Downloads config/vocab.json, loads spaCy model once, runs extract_sentences deduplicated by book_id
-  4. Uploads pending/{job_id}/word_book_sentences/{book_id}_word_book_sentences.json
-  5. Emits LPT-sorted GitHub Actions matrix JSON (longest estimated duration first)
+Canonical ls-intl-pipeline staging layout:
+  - Reads  staging/{job_id}/kaggle_raw/
+  - Writes staging/{job_id}/word_book_sentences/{book_id}_word_book_sentences.json
+  - Writes staging/{job_id}/job_plan.json (including audio attribution metadata per book-version)
 """
 
 from __future__ import annotations
@@ -23,6 +21,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from worker.common import (
+    AUDIO_ATTR_KEYS,
     discover_book_dirs,
     normalize_book_audio_version,
     parse_audio_version_num,
@@ -33,6 +32,7 @@ from worker.common import (
 )
 from worker.extract_sentences import load_spacy_nlp, load_vocab, run_extract_for_book
 from worker.r2_io import (
+    JSON_CONTENT_TYPE,
     create_r2_client,
     get_private_bucket,
     r2_download_prefix,
@@ -65,6 +65,17 @@ def _estimate_book_duration_sec(book_dir: Path, manifest_entry: dict[str, Any] |
     return max(60, total_ms // 1000)
 
 
+def _extract_audio_meta(book_meta: dict[str, Any], manifest_entry: dict[str, Any] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k in AUDIO_ATTR_KEYS:
+        val = (manifest_entry or {}).get(k)
+        if val is None or (isinstance(val, str) and not val.strip()):
+            val = book_meta.get(k)
+        if isinstance(val, str) and val.strip():
+            out[k] = val.strip()
+    return out
+
+
 def _write_gh_output(key: str, value: str) -> None:
     out_path = os.getenv("GITHUB_OUTPUT", "").strip()
     if out_path:
@@ -94,16 +105,10 @@ def main() -> int:
         sent_dir = td / "word_book_sentences"
         sent_dir.mkdir(parents=True, exist_ok=True)
 
-        # Prefer pending/{job_id}/kaggle_raw/, fall back to permanent archive/kaggle_raw/{job_id}/ for reruns
-        raw_prefix = f"pending/{job_id}/kaggle_raw/"
-        files = r2_download_prefix(client, priv_bucket, raw_prefix, raw_dir, workers=8)
-        source_used = raw_prefix
+        source_used = f"staging/{job_id}/kaggle_raw/"
+        files = r2_download_prefix(client, priv_bucket, source_used, raw_dir, workers=8)
         if not files:
-            arch_prefix = f"archive/kaggle_raw/{job_id}/"
-            files = r2_download_prefix(client, priv_bucket, arch_prefix, raw_dir, workers=8)
-            source_used = arch_prefix
-        if not files:
-            raise RuntimeError(f"No Kaggle raw bundle found in {raw_prefix} or archive/kaggle_raw/{job_id}/")
+            raise RuntimeError(f"No Kaggle raw bundle found in {source_used}")
 
         print(f"[INFO] Downloaded {len(files)} file(s) from {source_used}")
 
@@ -112,7 +117,6 @@ def main() -> int:
             raise RuntimeError("Missing manifest.json in Kaggle raw bundle")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-        # Verify sha256 for every listed zip/file
         expected_files: dict[str, Any] = manifest.get("files") or {}
         for rel_name, meta in expected_files.items():
             lp = raw_dir / Path(*rel_name.split("/"))
@@ -125,7 +129,6 @@ def main() -> int:
                     raise RuntimeError(f"SHA256 mismatch for {rel_name}: expected={exp_sha[:12]} actual={actual_sha[:12]}")
         print(f"[OK] SHA256 verification passed for {len(expected_files)} bundle file(s).")
 
-        # Extract all zip files
         zips = sorted(raw_dir.glob("*.zip"))
         if not zips:
             raise RuntimeError("No .zip bundle found in Kaggle raw directory")
@@ -136,7 +139,6 @@ def main() -> int:
         if not book_dirs:
             raise RuntimeError("No book directories containing book.json found in bundle")
 
-        # Sort by (book_id, version_num) so v1 is always primary for sentence extraction
         def _sort_key(bd: Path) -> tuple[str, int, str]:
             m = read_book_meta(bd)
             bid = str(m.get("book_id") or "").strip()
@@ -145,15 +147,12 @@ def main() -> int:
 
         book_dirs.sort(key=_sort_key)
 
-        # Build manifest lookup for overwrite flags / estimated durations
-        m_items = manifest.get("items") or []
         m_lookup: dict[tuple[str, str], dict[str, Any]] = {}
-        for it in m_items:
+        for it in (manifest.get("items") or []):
             bid = str(it.get("book_id") or "").strip()
             av = normalize_book_audio_version(it.get("audio_version"))
             m_lookup[(bid, av)] = it
 
-        # Filter if single-book rerun requested
         selected_dirs: list[Path] = []
         for bd in book_dirs:
             m = read_book_meta(bd)
@@ -171,7 +170,6 @@ def main() -> int:
             _write_gh_output("source_prefix", source_used)
             return 0
 
-        # Download vocab.json from private bucket config/vocab.json
         vocab_local = td / "vocab.json"
         vocab_objs = r2_list_objects(client, priv_bucket, "config/vocab.json")
         if "config/vocab.json" not in vocab_objs:
@@ -180,7 +178,6 @@ def main() -> int:
         vocab_map = load_vocab(vocab_cache_path=vocab_local)
         nlp = load_spacy_nlp(spacy_model)
 
-        # Deduplicated sentence extraction (1 time per book_id!)
         extracted_bids: set[str] = set()
         for bd in selected_dirs:
             m = read_book_meta(bd)
@@ -199,26 +196,28 @@ def main() -> int:
             r2_put_file(
                 client,
                 priv_bucket,
-                f"pending/{job_id}/word_book_sentences/{out_json.name}",
+                f"staging/{job_id}/word_book_sentences/{out_json.name}",
                 out_json,
-                content_type="application/json; charset=utf-8",
+                content_type=JSON_CONTENT_TYPE,
             )
             extracted_bids.add(bid)
             print(f"[OK] Extracted {bid}: {res.total_items} items / {res.matched_words} words")
 
-        # Build LPT-sorted matrix (longest estimated duration FIRST to eliminate tail stragglers!)
         matrix_entries: list[dict[str, Any]] = []
+        audio_meta_by_key: dict[str, dict[str, Any]] = {}
         for bd in selected_dirs:
             m = read_book_meta(bd)
             bid = str(m.get("book_id") or "").strip()
             av = normalize_book_audio_version(m.get("audio_version"))
+            book_key = f"{bid}__{av}"
             mi = m_lookup.get((bid, av)) or m_lookup.get((bid, "v1"))
             est_sec = _estimate_book_duration_sec(bd, mi)
             overwrite_audio = bool((mi or {}).get("overwrite_audio", False)) or (os.getenv("FORCE_OVERWRITE", "").lower() == "true")
+            audio_meta_by_key[book_key] = _extract_audio_meta(m, mi)
             matrix_entries.append({
                 "book_id": bid,
                 "audio_version": av,
-                "book_key": f"{bid}__{av}",
+                "book_key": book_key,
                 "dir_name": bd.name,
                 "estimated_duration_sec": est_sec,
                 "overwrite_audio": overwrite_audio,
@@ -226,11 +225,11 @@ def main() -> int:
 
         matrix_entries.sort(key=lambda x: (-int(x["estimated_duration_sec"]), x["book_id"], x["audio_version"]))
 
-        # Persist job plan for aggregate stage
         plan = {
             "job_id": job_id,
             "source_prefix": source_used,
             "items": matrix_entries,
+            "audio_meta_by_key": audio_meta_by_key,
             "kaggle_run_report": manifest.get("run_report") or {},
             "book_filter": sorted(book_filter),
         }
@@ -239,12 +238,11 @@ def main() -> int:
         r2_put_file(
             client,
             priv_bucket,
-            f"pending/{job_id}/job_plan.json",
+            f"staging/{job_id}/job_plan.json",
             plan_path,
-            content_type="application/json; charset=utf-8",
+            content_type=JSON_CONTENT_TYPE,
         )
 
-        # Also copy bundle metadata summary to stdout
         print(f"[OK] Prepared {len(matrix_entries)} book-version job(s) in LPT order:")
         for idx, it in enumerate(matrix_entries, start=1):
             print(f"  {idx:>2}. {it['book_key']} ({it['dir_name']}) ~{it['estimated_duration_sec']}s overwrite={it['overwrite_audio']}")

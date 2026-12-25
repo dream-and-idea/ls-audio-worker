@@ -2,7 +2,7 @@
 
 Strictly aligned with ITU-R BS.1770-4 / EBU R128 and LS_INTL v1.0:
   - Target integrated loudness: -14.0 LUFS (long: -15.0 ~ -13.0; short/sentence: -15.5 ~ -12.5)
-  - Target true peak: -1.5 dBTP (encode TP = -2.0 dBTP; safety limiter = -2.5 dB; hard cap <= -1.0 dBTP)
+  - Target true peak: -1.5 dBTP (encode TP = -2.8 dBTP; safety limiter = -2.8 dB / 0.7244; hard cap <= -1.0 dBTP)
   - Dynamic range target: LRA = 11.0 LU
   - Highpass: highpass=f=80 (removes DC offset and sub-80Hz plosives)
   - Adaptive zero-harm denoise (conservative — protects clean/good recordings first!):
@@ -708,7 +708,7 @@ def render_chapter_from_raw_sources(
     threads: int = 1,
     timeout: float = 1800.0,
 ) -> tuple[bool, str, int, dict[str, Any]]:
-    """Render raw MP3 segment(s) with adaptive zero-harm denoise + 2-pass loudnorm (-14 LUFS / -2.5 dB limiter).
+    """Render raw MP3 segment(s) with adaptive zero-harm denoise + 2-pass loudnorm (-14 LUFS / -2.8 dB limiter).
 
     Returns: (ok, msg, real_duration_ms, denoise_info)
     """

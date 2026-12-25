@@ -141,10 +141,14 @@ def validate_and_collect_book(
     if not _is_non_empty_str(level) or len(level.strip()) > 8:
         errors.append(f"book.json.level 必须为非空字符串且长度 ≤ 8: {level!r}")
 
-    for int_field in ("total_chapters", "total_paragraphs", "total_sentences", "total_words", "total_duration_ms"):
+    for int_field in ("total_chapters", "total_paragraphs", "total_sentences", "total_words"):
         v = book_meta.get(int_field)
         if not _is_int(v) or v < 0:
             errors.append(f"book.json.{int_field} 必须为非负整数: {v!r}")
+    if "total_duration_ms" in book_meta and book_meta["total_duration_ms"] is not None:
+        v = book_meta["total_duration_ms"]
+        if not _is_int(v) or v < 0:
+            errors.append(f"book.json.total_duration_ms 必须为非负整数: {v!r}")
 
     # 1.1 对齐后端 data_management/book/book_import.py & api/models/book.py 扩展元信息与 URL 长度校验
     for url_field in ("text_url", "audio_url"):
@@ -573,6 +577,8 @@ def validate_and_collect_book(
 def run_package_batch(
     book_inputs: list[tuple[Path, Path | None]],
     out_zip_path: Path,
+    *,
+    audio_manifests_by_book: dict[str, dict[str, dict[str, Any]]] | None = None,
 ) -> BatchPackageResult:
     """将 1 本或多本书按唯一标准结构（<book_id>/book.json）打包为一个批量导入 ZIP。
 
@@ -609,6 +615,10 @@ def run_package_batch(
         ordered_rel = ["book.json"] + sorted(k for k in bundle.entries if k != "book.json")
         for rel in ordered_rel:
             all_entries.append((f"{bundle.book_id}/{rel}", bundle.entries[rel]))
+        av_map = (audio_manifests_by_book or {}).get(bundle.book_id) or {}
+        for ver in sorted(av_map.keys()):
+            raw_m = json.dumps(av_map[ver], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            all_entries.append((f"{bundle.book_id}/audio_versions/{ver}/manifest.json", raw_m))
 
     if len(all_entries) > MAX_ZIP_FILES:
         raise ValueError(f"打包文件数 {len(all_entries)} 超过后端上限 {MAX_ZIP_FILES}")

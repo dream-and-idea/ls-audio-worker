@@ -1,29 +1,33 @@
 #!/usr/bin/env python3
-"""Stage 3 (aggregate): validate & package _books.zip, transfer covers from private R2 to static R2, archive permanently.
+"""Stage 3 (aggregate): canonical ls-intl-pipeline archiving + zero-orphan covers + import_manifest + optional webhook.
 
-Design rules:
-  - Runs with `if: always()` even if some Matrix books failed, so succeeded books are always delivered!
-  - Covers are fetched ONLY from private R2 (pending/{job_id}/covers_raw/{book_id}/ or archive/covers_raw/{job_id}/{book_id}/)
-    and ONLY for books whose audio succeeded -> ZERO orphan covers in static R2 bucket!
-  - Missing or failed cover NEVER fails the book; it is recorded cleanly in summary.json & Step Summary.
-  - Permanent archive in private bucket:
-      * archive/books_json/{job_id}/{book_key}/
-      * archive/word_book_sentences/{job_id}/{book_id}_word_book_sentences.json
-      * archive/import_zips/{job_id}/{job_id}_books.zip
-      * archive/covers_raw/{job_id}/{book_id}/
-      * archive/reports/{job_id}_summary.json
-  - Cleans pending/{job_id}/ objects ONLY when ALL books in the job succeeded (keeps failed books for instant rerun).
+Canonical ls-intl-pipeline layout (strictly aligned with LS_INTL docs/图书多版本音频与私有桶规范.md):
+  - books/{book_id}/text/                           (unique pure text, ZERO audio timestamps/URLs)
+      * manifest.json / book.json / chapters/*.json / extras/*.json / endnotes.json / word_book_sentences.json
+  - books/{book_id}/covers_raw/                     (ONLY for audio-succeeded books -> ZERO orphan covers)
+  - books/{book_id}/audio_versions/{version}/       (isolated per version)
+      * manifest.json / chapters/*.timeline.json / gpu_cache/* / report.json
+  - jobs/{job_id}/
+      * import_manifest.json                        (LS_INTL backend single pull entry)
+      * summary.json                                (full pipeline report)
+      * {job_id}_books.zip                          (local fallback import package matching new schema)
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import shutil
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import requests
 
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
@@ -38,6 +42,7 @@ from worker.package_book import run_package_batch
 from worker.prepare_covers import IMAGE_EXTS, prepare_covers_for_book
 from worker.r2_io import (
     COVER_CONTENT_TYPE,
+    JSON_CONTENT_TYPE,
     create_r2_client,
     get_private_bucket,
     get_static_bucket,
@@ -46,9 +51,91 @@ from worker.r2_io import (
     r2_get_file,
     r2_list_objects,
     r2_put_file,
+    r2_put_json,
     r2_upload_directory,
     r2_upload_media_map,
 )
+
+_STRIP_BOOK_KEYS = {"audio_url", "total_duration_ms", "audio_version", "audio_mode", "audio_urls", "overwrite_audio"}
+_STRIP_SECTION_KEYS = {"duration_ms", "trim_segments", "trim_start_ms", "trim_end_ms", "audio_file", "audio_url"}
+_STRIP_PARA_KEYS = {"start_ms", "end_ms"}
+_STRIP_SENT_KEYS = {"start_ms", "end_ms", "words"}
+
+
+def _build_pure_text_dir(
+    src_book_dir: Path,
+    dst_text_dir: Path,
+    *,
+    wbs_path: Path | None,
+    book_id: str,
+    job_id: str,
+) -> str:
+    """Create canonical pure-text directory (ZERO audio durations/timestamps/words/URLs) and return text_hash."""
+    dst_text_dir.mkdir(parents=True, exist_ok=True)
+    meta = json.loads((src_book_dir / "book.json").read_text(encoding="utf-8"))
+    pure_meta = {k: v for k, v in meta.items() if k not in _STRIP_BOOK_KEYS}
+
+    h = hashlib.sha256()
+
+    for list_key in ("chapters", "extras"):
+        raw_list = pure_meta.get(list_key)
+        if not isinstance(raw_list, list):
+            continue
+        cleaned_list = []
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            cleaned_item = {k: v for k, v in item.items() if k not in _STRIP_SECTION_KEYS}
+            rel = str(cleaned_item.get("json_file") or "").strip()
+            if rel:
+                src_p = src_book_dir / Path(*rel.replace("\\", "/").split("/"))
+                if src_p.is_file():
+                    ch_raw = json.loads(src_p.read_text(encoding="utf-8"))
+                    pure_ch = {k: v for k, v in ch_raw.items() if k not in _STRIP_SECTION_KEYS}
+                    pure_paras = []
+                    for p in ch_raw.get("paragraphs") or []:
+                        if not isinstance(p, dict):
+                            continue
+                        pp = {k: v for k, v in p.items() if k not in _STRIP_PARA_KEYS}
+                        pp["sentences"] = [
+                            {k: v for k, v in s.items() if k not in _STRIP_SENT_KEYS}
+                            for s in (p.get("sentences") or [])
+                            if isinstance(s, dict)
+                        ]
+                        pure_paras.append(pp)
+                    pure_ch["paragraphs"] = pure_paras
+                    dst_p = dst_text_dir / Path(*rel.replace("\\", "/").split("/"))
+                    write_compact_json(dst_p, pure_ch)
+                    h.update(dst_p.read_bytes())
+            cleaned_list.append(cleaned_item)
+        pure_meta[list_key] = cleaned_list
+
+    # Copy endnotes.json if present
+    endnotes_name = str(pure_meta.get("endnotes_file") or "endnotes.json").strip()
+    ef_src = src_book_dir / Path(*endnotes_name.replace("\\", "/").split("/"))
+    if ef_src.is_file():
+        ef_dst = dst_text_dir / Path(*endnotes_name.replace("\\", "/").split("/"))
+        ef_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ef_src, ef_dst)
+        h.update(ef_dst.read_bytes())
+
+    # Copy unique word_book_sentences.json if present
+    if wbs_path is not None and wbs_path.is_file():
+        shutil.copy2(wbs_path, dst_text_dir / "word_book_sentences.json")
+
+    book_json_dst = dst_text_dir / "book.json"
+    write_compact_json(book_json_dst, pure_meta)
+    h.update(book_json_dst.read_bytes())
+    text_hash = h.hexdigest()
+
+    write_compact_json(dst_text_dir / "manifest.json", {
+        "schema_version": 5,
+        "book_id": book_id,
+        "text_hash": text_hash,
+        "job_id": job_id,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    })
+    return text_hash
 
 
 def _process_book_cover_from_private(
@@ -61,11 +148,11 @@ def _process_book_cover_from_private(
 ) -> dict[str, Any]:
     raw_cov_dir = work_dir / "covers_raw" / book_id
     out_cov_dir = work_dir / "covers_webp" / book_id
-    pending_pref = f"pending/{job_id}/covers_raw/{book_id}/"
-    arch_pref = f"archive/covers_raw/{job_id}/{book_id}/"
+    staging_pref = f"staging/{job_id}/covers_raw/{book_id}/"
+    arch_pref = f"books/{book_id}/covers_raw/"
 
-    downloaded = r2_download_prefix(client, priv_bucket, pending_pref, raw_cov_dir, workers=4)
-    src_pref = pending_pref
+    downloaded = r2_download_prefix(client, priv_bucket, staging_pref, raw_cov_dir, workers=4)
+    src_pref = staging_pref
     if not downloaded:
         downloaded = r2_download_prefix(client, priv_bucket, arch_pref, raw_cov_dir, workers=4)
         src_pref = arch_pref
@@ -100,8 +187,8 @@ def _process_book_cover_from_private(
             workers=6,
             purge_cdn=True,
         )
-        # Archive raw cover sources permanently in private bucket
-        if src_pref == pending_pref:
+        # Archive raw cover sources permanently under books/{book_id}/covers_raw/
+        if src_pref == staging_pref:
             r2_upload_directory(client, priv_bucket, raw_cov_dir, arch_pref.rstrip("/"), workers=4)
         return {
             "status": "uploaded",
@@ -113,6 +200,27 @@ def _process_book_cover_from_private(
         return {"status": "failed", "message": f"{type(exc).__name__}: {exc}"}
 
 
+def _notify_backend_webhook(manifest_key: str, job_id: str) -> dict[str, Any]:
+    webhook_url = os.getenv("BACKEND_WEBHOOK_URL", "").strip()
+    token = os.getenv("BOOK_IMPORT_TOKEN", "").strip()
+    if not webhook_url or not token:
+        return {"status": "skipped", "reason": "BACKEND_WEBHOOK_URL or BOOK_IMPORT_TOKEN not set"}
+
+    raw_body = json.dumps({"manifest_key": manifest_key, "job_id": job_id}, separators=(",", ":")).encode("utf-8")
+    ts = str(int(time.time()))
+    sig = hmac.new(token.encode("utf-8"), f"{ts}.".encode("utf-8") + raw_body, hashlib.sha256).hexdigest()
+    headers = {
+        "Content-Type": "application/json",
+        "X-Timestamp": ts,
+        "X-Signature": sig,
+    }
+    try:
+        resp = requests.post(webhook_url, data=raw_body, headers=headers, timeout=20)
+        return {"status": "sent", "http_status": resp.status_code, "body": resp.text[:300]}
+    except Exception as exc:
+        return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+
 def _write_step_summary(summary: dict[str, Any]) -> None:
     path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
     if not path:
@@ -122,10 +230,12 @@ def _write_step_summary(summary: dict[str, Any]) -> None:
         "",
         f"- **Status**: `{summary['overall_status']}`",
         f"- **Succeeded**: {summary['succeeded_count']} | **Failed**: {summary['failed_count']} | **Covers Uploaded**: {summary['covers_uploaded']} | **Covers Missing/Failed**: {summary['covers_missing_or_failed']}",
-        f"- **Import ZIP**: `{summary.get('import_zip_key') or 'N/A'}`",
+        f"- **Import Manifest**: `{summary.get('import_manifest_key') or 'N/A'}`",
+        f"- **Import ZIP (fallback)**: `{summary.get('import_zip_key') or 'N/A'}`",
+        f"- **Backend Webhook**: `{summary.get('webhook', {}).get('status', '-')}`",
         "",
-        "| Book | Version | Audio | Denoise (none/gentle/mod) | Cover | Time | Notes |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
+        "| Book | Version | Audio | Timelines | Denoise (none/gentle/mod) | Cover | Time | Notes |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
     ]
     for r in summary.get("books") or []:
         dn = r.get("denoise_stats") or {}
@@ -134,7 +244,9 @@ def _write_step_summary(summary: dict[str, Any]) -> None:
         cov_s = cov.get("status", "-")
         t_s = f"{r.get('total_sec', 0):.0f}s" if r.get("total_sec") else "-"
         note = r.get("error") or cov.get("message") or ""
-        lines.append(f"| `{r['book_id']}` | `{r['audio_version']}` | `{r['status']}` | `{dn_str}` | `{cov_s}` | {t_s} | {note[:120]} |")
+        lines.append(
+            f"| `{r['book_id']}` | `{r['audio_version']}` | `{r['status']}` | {r.get('timelines_archived', 0)} | `{dn_str}` | `{cov_s}` | {t_s} | {note[:120]} |"
+        )
     with open(path, "a", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
@@ -148,21 +260,21 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix=f"gha_agg_{job_id}_") as td_s:
         td = Path(td_s)
         plan_path = td / "job_plan.json"
-        plan_objs = r2_list_objects(client, priv_bucket, f"pending/{job_id}/job_plan.json")
-        if f"pending/{job_id}/job_plan.json" not in plan_objs:
-            raise RuntimeError(f"Missing pending/{job_id}/job_plan.json")
-        r2_get_file(client, priv_bucket, f"pending/{job_id}/job_plan.json", plan_path)
+        plan_key = f"staging/{job_id}/job_plan.json"
+        plan_objs = r2_list_objects(client, priv_bucket, plan_key)
+        if plan_key not in plan_objs:
+            raise RuntimeError(f"Missing {plan_key}")
+        r2_get_file(client, priv_bucket, plan_key, plan_path)
         plan = json.loads(plan_path.read_text(encoding="utf-8"))
         plan_items: list[dict[str, Any]] = plan.get("items") or []
 
-        # Collect book results + clamped JSONs
         results_dir = td / "results"
-        r2_download_prefix(client, priv_bucket, f"pending/{job_id}/results/", results_dir, workers=16)
+        r2_download_prefix(client, priv_bucket, f"staging/{job_id}/results/", results_dir, workers=16)
         sent_dir = td / "word_book_sentences"
-        r2_download_prefix(client, priv_bucket, f"pending/{job_id}/word_book_sentences/", sent_dir, workers=8)
+        r2_download_prefix(client, priv_bucket, f"staging/{job_id}/word_book_sentences/", sent_dir, workers=8)
 
         book_rows: list[dict[str, Any]] = []
-        ok_by_book_id: dict[str, list[tuple[int, dict[str, Any], Path]]] = {}
+        ok_by_book_id: dict[str, list[tuple[int, dict[str, Any], Path, Path]]] = {}
 
         for it in plan_items:
             bk = it["book_key"]
@@ -181,28 +293,74 @@ def main() -> int:
             r_data = json.loads(res_file.read_text(encoding="utf-8"))
             if r_data.get("status") == "ok":
                 b_json_dir = results_dir / bk / "book_json"
-                # Archive final clamped JSON permanently to archive/books_json/{job_id}/{bk}/
-                r2_upload_directory(
-                    client,
-                    priv_bucket,
-                    b_json_dir,
-                    f"archive/books_json/{job_id}/{bk}",
-                    workers=16,
-                )
-                ok_by_book_id.setdefault(bid, []).append((parse_audio_version_num(av), r_data, b_json_dir))
+                b_tl_dir = results_dir / bk / "timelines"
+                ok_by_book_id.setdefault(bid, []).append((parse_audio_version_num(av), r_data, b_json_dir, b_tl_dir))
             book_rows.append(r_data)
 
-        # Archive deduplicated word_book_sentences permanently
-        for sp in sorted(sent_dir.glob("*.json")):
-            r2_put_file(
-                client,
-                priv_bucket,
-                f"archive/word_book_sentences/{job_id}/{sp.name}",
-                sp,
-                content_type="application/json; charset=utf-8",
-            )
+        # Archive canonical text + audio_versions/{ver}/ permanently under books/{book_id}/
+        import_manifest_books: list[dict[str, Any]] = []
+        package_inputs: list[tuple[Path, Path | None, dict[str, dict[str, Any]]]] = []
+        pure_text_root = td / "pure_text"
 
-        # Transfer covers from private bucket -> static bucket ONLY for succeeded books!
+        for bid in sorted(ok_by_book_id.keys()):
+            versions_sorted = sorted(ok_by_book_id[bid], key=lambda x: x[0])
+            _, _, primary_json_dir, _ = versions_sorted[0]
+            sp = sent_dir / f"{bid}_word_book_sentences.json"
+            wbs_p = sp if sp.is_file() else None
+
+            # 1) Unique pure text under books/{bid}/text/ (ONLY write if absent so existing canonical text is untouched)
+            text_prefix = f"books/{bid}/text/"
+            existing_text = r2_list_objects(client, priv_bucket, f"{text_prefix}book.json")
+            b_pure_dir = pure_text_root / bid
+            _build_pure_text_dir(primary_json_dir, b_pure_dir, wbs_path=wbs_p, book_id=bid, job_id=job_id)
+            if f"{text_prefix}book.json" not in existing_text:
+                r2_upload_directory(client, priv_bucket, b_pure_dir, text_prefix.rstrip("/"), workers=16)
+
+            # 2) Per-version isolated archive under books/{bid}/audio_versions/{ver}/
+            av_entries_for_manifest: list[dict[str, Any]] = []
+            audio_manifests_for_zip: dict[str, dict[str, Any]] = {}
+            for _, r_data, b_json_dir, b_tl_dir in versions_sorted:
+                av = str(r_data["audio_version"])
+                av_prefix = f"books/{bid}/audio_versions/{av}"
+                audio_meta = dict(r_data.get("audio_meta") or {})
+                av_manifest = {
+                    "schema_version": 1,
+                    "book_id": bid,
+                    "version": av,
+                    "label": str(audio_meta.get("label") or ""),
+                    "label_en": str(audio_meta.get("label_en") or ""),
+                    "narrator": str(audio_meta.get("narrator") or ""),
+                    "reader_type": str(audio_meta.get("reader_type") or "solo"),
+                    "accent": str(audio_meta.get("accent") or ""),
+                    "audio_source": str(audio_meta.get("audio_source") or ""),
+                    "audio_url": str(audio_meta.get("audio_url") or ""),
+                    "license": str(audio_meta.get("license") or ""),
+                    "notes": str(audio_meta.get("notes") or ""),
+                    "total_duration_ms": int(r_data.get("total_duration_ms") or 0),
+                    "job_id": job_id,
+                    "chapters": list(r_data.get("chapter_manifest_rows") or []),
+                }
+                r2_put_json(client, priv_bucket, f"{av_prefix}/manifest.json", av_manifest)
+                r2_put_json(client, priv_bucket, f"{av_prefix}/report.json", r_data)
+                if b_tl_dir.is_dir():
+                    r2_upload_directory(client, priv_bucket, b_tl_dir, f"{av_prefix}/chapters", workers=16)
+                cache_dir = b_json_dir / "cache"
+                if cache_dir.is_dir():
+                    r2_upload_directory(client, priv_bucket, cache_dir, f"{av_prefix}/gpu_cache", workers=8)
+                av_entries_for_manifest.append({
+                    "version": av,
+                    "manifest_key": f"{av_prefix}/manifest.json",
+                })
+                audio_manifests_for_zip[av] = av_manifest
+
+            import_manifest_books.append({
+                "book_id": bid,
+                "text_prefix": text_prefix,
+                "audio_versions": av_entries_for_manifest,
+            })
+            package_inputs.append((b_pure_dir, wbs_p, audio_manifests_for_zip))
+
+        # 3) Covers ONLY for succeeded books -> ZERO orphan covers!
         covers_uploaded = 0
         covers_missing_or_failed = 0
         cover_status_by_bid: dict[str, dict[str, Any]] = {}
@@ -219,25 +377,39 @@ def main() -> int:
             elif r.get("status") != "ok":
                 r["cover"] = {"status": "skipped_audio_failed"}
 
-        # Package primary version (lowest version_num, e.g. v1) per succeeded book_id into <job_id>_books.zip
-        package_inputs: list[tuple[Path, Path | None]] = []
-        for bid in sorted(ok_by_book_id.keys()):
-            versions_sorted = sorted(ok_by_book_id[bid], key=lambda x: x[0])
-            _, _, primary_dir = versions_sorted[0]
-            sp = sent_dir / f"{bid}_word_book_sentences.json"
-            package_inputs.append((primary_dir, sp if sp.is_file() else None))
-
+        # 4) Fallback local ZIP matching new pure-text + audio_versions/{ver}/manifest.json layout
         import_zip_key = ""
         package_warnings: list[str] = []
         if package_inputs:
             zip_out = td / f"{job_id}_books.zip"
-            pkg_res = run_package_batch(package_inputs, zip_out)
+            pkg_res = run_package_batch(
+                [(bdir, wbs_p) for bdir, wbs_p, _ in package_inputs],
+                zip_out,
+                audio_manifests_by_book={
+                    bdir.name: amap for bdir, _, amap in package_inputs
+                },
+            )
             package_warnings = list(getattr(pkg_res, "warnings", []) or [])
-            import_zip_key = f"archive/import_zips/{job_id}/{job_id}_books.zip"
+            import_zip_key = f"jobs/{job_id}/{job_id}_books.zip"
             r2_put_file(client, priv_bucket, import_zip_key, zip_out, content_type="application/zip")
-            print(f"[OK] Packaged & archived import ZIP: {import_zip_key}")
+            print(f"[OK] Packaged & archived fallback ZIP: {import_zip_key}")
 
-        # Build & archive final comprehensive report
+        # 5) Write canonical import_manifest.json (single pull entry for LS_INTL!)
+        import_manifest_key = ""
+        webhook_res: dict[str, Any] = {"status": "skipped", "reason": "no_succeeded_books"}
+        if import_manifest_books:
+            import_manifest_key = f"jobs/{job_id}/import_manifest.json"
+            r2_put_json(client, priv_bucket, import_manifest_key, {
+                "schema_version": 1,
+                "job_id": job_id,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "books": import_manifest_books,
+            })
+            print(f"[OK] Wrote canonical import manifest: {import_manifest_key}")
+            webhook_res = _notify_backend_webhook(import_manifest_key, job_id)
+            print(f"[WEBHOOK] {webhook_res}")
+
+        # 6) Archive final comprehensive report under jobs/{job_id}/summary.json
         succeeded_count = sum(1 for r in book_rows if r.get("status") == "ok")
         failed_count = len(book_rows) - succeeded_count
         overall_status = (
@@ -253,27 +425,27 @@ def main() -> int:
             "failed_count": failed_count,
             "covers_uploaded": covers_uploaded,
             "covers_missing_or_failed": covers_missing_or_failed,
+            "import_manifest_key": import_manifest_key,
             "import_zip_key": import_zip_key,
+            "webhook": webhook_res,
             "package_warnings": package_warnings,
             "kaggle_run_report": plan.get("kaggle_run_report") or {},
             "books": book_rows,
         }
-        report_path = td / f"{job_id}_summary.json"
-        write_compact_json(report_path, summary)
-        report_key = f"archive/reports/{job_id}_summary.json"
-        r2_put_file(client, priv_bucket, report_key, report_path, content_type="application/json; charset=utf-8")
+        report_key = f"jobs/{job_id}/summary.json"
+        r2_put_json(client, priv_bucket, report_key, summary)
         print(f"[OK] Final report archived: {report_key}")
 
         _write_step_summary(summary)
 
-        # Clean pending/{job_id}/ ONLY if everything succeeded; otherwise keep for 1-click rerun (7d lifecycle cleans up)
+        # 7) Clean staging/{job_id}/ ONLY if everything succeeded; retain for 1-click rerun otherwise
         if failed_count == 0 and covers_missing_or_failed == 0 and not plan.get("book_filter"):
-            pending_keys = list(r2_list_objects(client, priv_bucket, f"pending/{job_id}/").keys())
-            if pending_keys:
-                deleted = r2_delete_keys(client, priv_bucket, pending_keys)
-                print(f"[CLEAN] Removed {deleted} completed staging object(s) under pending/{job_id}/")
+            staging_keys = list(r2_list_objects(client, priv_bucket, f"staging/{job_id}/").keys())
+            if staging_keys:
+                deleted = r2_delete_keys(client, priv_bucket, staging_keys)
+                print(f"[CLEAN] Removed {deleted} completed staging object(s) under staging/{job_id}/")
         else:
-            print(f"[KEEP] Retaining pending/{job_id}/ for rerun (failed={failed_count}, cover_issues={covers_missing_or_failed}).")
+            print(f"[KEEP] Retaining staging/{job_id}/ for rerun (failed={failed_count}, cover_issues={covers_missing_or_failed}).")
 
         return 0 if failed_count == 0 else 1
 

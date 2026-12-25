@@ -17,6 +17,17 @@ from typing import Any
 COVER_LANGS = ("en", "zh_cn", "zh_tw")
 COVER_SIZES = ("sm", "lg")
 DEFAULT_BOOK_AUDIO_VERSION = "v1"
+AUDIO_ATTR_KEYS = (
+    "narrator",
+    "label",
+    "label_en",
+    "accent",
+    "reader_type",
+    "audio_source",
+    "audio_url",
+    "license",
+    "notes",
+)
 _BOOK_AUDIO_VERSION_RE = re.compile(r"^v[1-9]\d*$")
 SKIP_SCAN_DIRS = {".git", "__pycache__", "_extracted", "cache"}
 

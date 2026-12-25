@@ -8,7 +8,9 @@ Security rules (public repo):
 
 from __future__ import annotations
 
+import json
 import os
+import tempfile
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -22,6 +24,7 @@ from botocore.exceptions import ClientError
 
 AUDIO_CONTENT_TYPE = "audio/mp4"
 COVER_CONTENT_TYPE = "image/webp"
+JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 MEDIA_CACHE_CONTROL = "public, max-age=2592000, no-transform"
 PURGE_BATCH_SIZE = 30
 
@@ -141,6 +144,35 @@ def r2_get_file(client, bucket: str, key: str, local_path: Path, retries: int = 
     raise RuntimeError(f"R2 GET failed for key={key}: {last_exc}")
 
 
+def r2_put_json(
+    client,
+    bucket: str,
+    key: str,
+    payload: Any,
+    *,
+    cache_control: str | None = None,
+    retries: int = 3,
+) -> int:
+    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+        tf.write(data)
+        tmp_p = Path(tf.name)
+    try:
+        return r2_put_file(client, bucket, key, tmp_p, content_type=JSON_CONTENT_TYPE, cache_control=cache_control, retries=retries)
+    finally:
+        tmp_p.unlink(missing_ok=True)
+
+
+def r2_get_json(client, bucket: str, key: str, retries: int = 3) -> Any:
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+        tmp_p = Path(tf.name)
+    try:
+        r2_get_file(client, bucket, key, tmp_p, retries=retries)
+        return json.loads(tmp_p.read_text(encoding="utf-8"))
+    finally:
+        tmp_p.unlink(missing_ok=True)
+
+
 def r2_delete_keys(client, bucket: str, keys: list[str]) -> int:
     deleted = 0
     for i in range(0, len(keys), 1000):
@@ -231,7 +263,16 @@ def r2_upload_media_map(
     if not items:
         return 0, 0, 0, []
 
-    prefixes = sorted({"/".join(k.split("/")[:3]) + "/" for k, _, _ in items})
+    def _list_prefix_for_key(k: str) -> str:
+        parts = k.split("/")
+        # book_audio/{bid}/{ver}/file -> book_audio/{bid}/{ver}/ ; book_cover/{bid}/file -> book_cover/{bid}/
+        if len(parts) >= 4:
+            return "/".join(parts[:3]) + "/"
+        if len(parts) >= 3:
+            return "/".join(parts[:2]) + "/"
+        return parts[0] + "/"
+
+    prefixes = sorted({_list_prefix_for_key(k) for k, _, _ in items})
     existing_sizes: dict[str, int] = {}
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(prefixes)))) as pool:
         for res in pool.map(lambda pref: r2_list_objects(client, bucket, pref), prefixes):
