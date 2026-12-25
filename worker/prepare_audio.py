@@ -519,6 +519,45 @@ class _BatchRangeDownloader:
 
         self._workers: list[threading.Thread] = []
         self._prober_thread: threading.Thread | None = None
+        self._watchdog_thread: threading.Thread | None = None
+        self._global_stall_min_bps = 100.0 * 1024.0  # 全局总速度 < 100 KB/s
+        self._global_stall_max_sec = 180.0           # 持续 3 分钟触发整书下载熔断
+
+    def _watchdog_loop(self) -> None:
+        """全局总下载速率看门狗：防源站整体限流/卡死白耗 6h Runner 时长。"""
+        low_since: float | None = None
+        grace_until = self._t0 + 20.0
+        while not self.stop_flag:
+            time.sleep(5.0)
+            if self.stop_flag:
+                return
+            fd, ft, _, _, spd = self.snapshot_stats()
+            if fd >= ft:
+                return
+            now = time.monotonic()
+            if now < grace_until:
+                continue
+            if spd < self._global_stall_min_bps:
+                if low_since is None:
+                    low_since = now
+                elif (now - low_since) >= self._global_stall_max_sec:
+                    err = RuntimeError(
+                        f"全局下载总速率过低 ({spd / 1024.0:.1f} KB/s < 100 KB/s 持续 {int(now - low_since)}s)，"
+                        f"已自动熔断退出避免浪费 GitHub Actions 时长（已完成 {fd}/{ft} 章）"
+                    )
+                    print(f"[FATAL] {err}")
+                    with self.cond:
+                        self.stop_flag = True
+                        pending = list(self.active_files)
+                        self.cond.notify_all()
+                    for fs in pending:
+                        self._fail_file(fs, err)
+                    for _, _, _, fut in self.jobs:
+                        if not fut.done():
+                            fut.set_exception(err)
+                    return
+            else:
+                low_since = None
 
     def _add_bytes(self, n: int) -> None:
         now = time.monotonic()
@@ -875,6 +914,8 @@ class _BatchRangeDownloader:
         ]
         for th in self._workers:
             th.start()
+        self._watchdog_thread = threading.Thread(target=self._watchdog_loop, name="range-dl-watchdog", daemon=True)
+        self._watchdog_thread.start()
 
     def close(self, cancel: bool = False) -> None:
         if cancel:
