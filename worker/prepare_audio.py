@@ -75,7 +75,7 @@ AUDIO_SAMPLE_RATE = str(BOOK_SAMPLE_RATE)
 
 # 内存 BS.1770-4 快速通道安全带（相对后端 ±1.5 LU 验收范围留出 0.6 LU 双向安全冗余）
 _FAST_PASS_LUFS_TOL = 0.9   # [-14.9, -13.1] LUFS 直接走单次编码+限幅快速通道；超出则直入分支 A/B 补跑
-_FAST_PASS_MAX_PEAK = 0.755  # 约 -2.44 dBFS（与 -2.5 dB 限幅器一致）
+_FAST_PASS_MAX_PEAK = 0.724  # 约 -2.8 dBFS（与最新 -2.8 dB 限幅器一致）
 
 _DL_SESSION_LOCAL = threading.local()
 

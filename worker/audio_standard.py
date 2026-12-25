@@ -33,12 +33,14 @@ from typing import Any
 
 TARGET_LUFS = -14.0
 TARGET_TP = -1.5
-ENCODE_TP = -2.0
+# Aligned with LS_INTL docs/音频响度与编码标准.md v1.0 (latest update):
+# ENCODE_TP = -2.8 dBTP & alimiter = -2.8 dB (0.7244) reserves 1.3 dB headroom for AAC inter-sample peaks
+ENCODE_TP = -2.8
 TARGET_LRA = 11.0
 HIGHPASS_HZ = 80
 SHORT_AUDIO_THRESHOLD_SEC = 3.0
 
-LIMITER_LINEAR = 0.7499  # -2.5 dB
+LIMITER_LINEAR = 0.7244  # -2.8 dB
 SAFETY_LIMITER_AF = (
     f"alimiter=limit={LIMITER_LINEAR:.4f}:attack=5:release=50:level=false:latency=true"
 )
@@ -890,7 +892,7 @@ def render_chapter_from_raw_sources(
                     cur_lufs = wav_m.lufs if _is_valid_lufs(wav_m.lufs) else m.lufs
                 if _is_valid_lufs(cur_lufs):
                     gain_db = _clamp(TARGET_LUFS - float(cur_lufs), -18.0, 22.0)
-                    lim_db = -2.5
+                    lim_db = -2.8
                     for attempt_idx in range(10):
                         if attempt_idx > 0:
                             tp_ok = m.true_peak is not None and m.true_peak <= MAX_TRUE_PEAK_DBTP
@@ -899,16 +901,16 @@ def render_chapter_from_raw_sources(
                                 lim_db = max(-6.0, lim_db - max(0.5, min(2.5, tp_over)))
                             elif (
                                 m.true_peak is not None
-                                and m.true_peak < -2.2
+                                and m.true_peak < -2.4
                                 and _is_valid_lufs(m.lufs)
                                 and m.lufs < (TARGET_LUFS - LONG_LUFS_TOLERANCE)
-                                and lim_db < -2.5
+                                and lim_db < -2.8
                             ):
-                                lim_db = min(-2.5, lim_db + min(0.6, (-1.8 - m.true_peak) * 0.5))
+                                lim_db = min(-2.8, lim_db + min(0.6, (-1.8 - m.true_peak) * 0.5))
                             if _is_valid_lufs(m.lufs):
                                 delta = TARGET_LUFS - float(m.lufs)
                                 if abs(delta) >= 0.15 or tp_ok:
-                                    factor = 1.5 if (delta > 0 and lim_db < -2.5) else (1.25 if delta > 0 else 1.0)
+                                    factor = 1.5 if (delta > 0 and lim_db < -2.8) else (1.25 if delta > 0 else 1.0)
                                     gain_db = _clamp(gain_db + _clamp(delta * factor, -4.0, 6.0), -18.0, 28.0)
                         lim_lin = 10.0 ** (lim_db / 20.0)
                         limiter_af = f"alimiter=limit={lim_lin:.4f}:attack=5:release=50:level=false:latency=true"
