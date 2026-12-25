@@ -5,12 +5,14 @@ Strictly aligned with ITU-R BS.1770-4 / EBU R128 and LS_INTL v1.0:
   - Target true peak: -1.5 dBTP (encode TP = -2.0 dBTP; safety limiter = -2.5 dB; hard cap <= -1.0 dBTP)
   - Dynamic range target: LRA = 11.0 LU
   - Highpass: highpass=f=80 (removes DC offset and sub-80Hz plosives)
-  - Adaptive zero-harm denoise (measures real 10th-percentile 50ms RMS noise floor first):
-      * Pristine studio (nf <= -55 dBFS, or snr >= 40 dB and nf <= -50 dBFS):
-          ZERO afftdn! Pure highpass=f=80 (100% lossless clarity, faster too!)
-      * Light room tone (-55 < nf <= -42 dBFS):
-          highpass=f=80,lowpass=f=14000,afftdn=nr=6:nf=<clamped>:tn=1
-      * Noticeably noisy (nf > -42 dBFS):
+  - Adaptive zero-harm denoise (conservative — protects clean/good recordings first!):
+      Measures 5th-percentile 50ms active-frame RMS noise floor (avoids mistaking fast-read
+      consonants for background noise) and 90th-percentile speech level:
+      * Pristine / good (nf <= -52 dBFS, OR snr >= 36 dB and nf <= -46 dBFS):
+          ZERO afftdn, ZERO lowpass! Pure highpass=f=80 (100% original clarity & air!)
+      * Light background noise (otherwise, unless both nf > -40 dBFS AND snr < 30 dB):
+          highpass=f=80,afftdn=nr=5:nf=<clamped>:tn=1 (NO lowpass, max 5 dB gentle lift!)
+      * Truly noisy (nf > -40 dBFS AND snr < 30 dB):
           highpass=f=80,lowpass=f=12000,afftdn=nr=10:nf=<clamped>:tn=1
   - Output: .m4a (AAC-LC aac_low, 1ch Mono, 44100 Hz, 64k, -movflags +faststart)
 """
@@ -57,11 +59,13 @@ SHORT_LUFS_TOLERANCE = 1.5
 SHORT_PLOSIVE_FLOOR_LUFS = -16.5
 MAX_TRUE_PEAK_DBTP = -1.0
 
-# Adaptive denoise thresholds (dBFS on 50ms active-frame RMS percentiles)
-CLEAN_NOISE_FLOOR_DB = -55.0
-CLEAN_SNR_FALLBACK_FLOOR_DB = -50.0
-CLEAN_SNR_THRESHOLD_DB = 40.0
-LIGHT_NOISE_FLOOR_DB = -42.0
+# Conservative adaptive denoise thresholds (dBFS on 50ms active-frame RMS percentiles)
+# Philosophy: "rather skip denoise than harm a good recording; still clean genuinely noisy ones."
+CLEAN_NOISE_FLOOR_DB = -52.0
+CLEAN_SNR_FALLBACK_FLOOR_DB = -46.0
+CLEAN_SNR_THRESHOLD_DB = 36.0
+MODERATE_NOISE_FLOOR_DB = -40.0
+MODERATE_SNR_CEILING_DB = 30.0
 
 _MIN_GAIN_DB = -24.0
 _MAX_LINEAR_GAIN_DB = 24.0
@@ -201,14 +205,15 @@ def measure_wav_noise_profile(wav_path: Path) -> dict[str, Any]:
         return {"tier": "none", "noise_floor_db": None, "speech_db": None, "snr_db": None, "filter": None}
 
     all_db = np.concatenate(frame_dbs)
-    if all_db.size < 40:  # <2s valid audio -> never run FFT denoise
+    if all_db.size < 80:  # <4s valid audio -> never run FFT denoise
         return {"tier": "none", "noise_floor_db": None, "speech_db": None, "snr_db": None, "filter": None}
 
-    nf_db = float(np.percentile(all_db, 10))
+    # Use 5th percentile so fast-read chapters with scarce pauses never mistake soft consonants for noise floor
+    nf_db = float(np.percentile(all_db, 5))
     speech_db = float(np.percentile(all_db, 90))
     snr_db = speech_db - nf_db
 
-    # Pristine studio recordings: ZERO afftdn, preserve 100% original clarity and air
+    # Pristine / good recordings: ZERO afftdn, ZERO lowpass (100% original vocal clarity & studio air)
     if nf_db <= CLEAN_NOISE_FLOOR_DB or (snr_db >= CLEAN_SNR_THRESHOLD_DB and nf_db <= CLEAN_SNR_FALLBACK_FLOOR_DB):
         return {
             "tier": "none",
@@ -218,25 +223,25 @@ def measure_wav_noise_profile(wav_path: Path) -> dict[str, Any]:
             "filter": None,
         }
 
-    # Light room tone / decent home mic: ultra-gentle adaptive tracking (max 6 dB attenuation)
-    if nf_db <= LIGHT_NOISE_FLOOR_DB:
-        nf_param = int(round(_clamp(nf_db - 2.0, -65.0, -35.0)))
+    # Genuinely noisy (loud steady hiss/hum AND low SNR): controlled adaptive denoise (max 10 dB)
+    if nf_db > MODERATE_NOISE_FLOOR_DB and snr_db < MODERATE_SNR_CEILING_DB:
+        nf_param = int(round(_clamp(nf_db - 1.0, -50.0, -25.0)))
         return {
-            "tier": "gentle",
+            "tier": "moderate",
             "noise_floor_db": round(nf_db, 1),
             "speech_db": round(speech_db, 1),
             "snr_db": round(snr_db, 1),
-            "filter": f"lowpass=f=14000,afftdn=nr=6:nf={nf_param}:tn=1",
+            "filter": f"lowpass=f=12000,afftdn=nr=10:nf={nf_param}:tn=1",
         }
 
-    # Noticeably noisy / fan / tape hiss: controlled adaptive denoise (max 10 dB, floor capped at -25 dB)
-    nf_param = int(round(_clamp(nf_db - 1.0, -50.0, -25.0)))
+    # Light background noise: ultra-mild tracking ONLY (NO lowpass, max 5 dB attenuation)
+    nf_param = int(round(_clamp(nf_db - 2.0, -65.0, -35.0)))
     return {
-        "tier": "moderate",
+        "tier": "gentle",
         "noise_floor_db": round(nf_db, 1),
         "speech_db": round(speech_db, 1),
         "snr_db": round(snr_db, 1),
-        "filter": f"lowpass=f=12000,afftdn=nr=10:nf={nf_param}:tn=1",
+        "filter": f"afftdn=nr=5:nf={nf_param}:tn=1",
     }
 
 

@@ -370,11 +370,20 @@ def _download_single_stream(url: str, dst: Path, retries: int = 4, timeout: floa
                         raise RuntimeError(f"HTTP {resp.status_code}")
                     resp.raise_for_status()
                     with open(tmp, "wb") as out:
+                        t_stream_start = time.monotonic()
+                        got_bytes = 0
                         for chunk in resp.iter_content(chunk_size=131072):
                             if chunk:
                                 out.write(chunk)
+                                got_bytes += len(chunk)
                                 if on_bytes is not None:
                                     on_bytes(len(chunk))
+                            elapsed = time.monotonic() - t_stream_start
+                            # Anti-stall watchdog: kill trickling (<24 KB/s after 12s) or >10min single-file hangs
+                            if elapsed >= 600.0:
+                                raise RuntimeError(f"单文件下载超时 ({elapsed:.0f}s)")
+                            if elapsed >= 12.0 and (got_bytes / elapsed) < 24576.0:
+                                raise RuntimeError(f"下载速率过慢自动中断重试 ({got_bytes / elapsed / 1024:.1f} KB/s)")
             else:
                 req = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as out:
@@ -764,18 +773,35 @@ class _BatchRangeDownloader:
                         break
                     u = mirrors[(wid + mirror_off + att) % len(mirrors)]
                     try:
-                        r = sess.get(
+                        with sess.get(
                             u,
                             headers={**_build_raw_dl_headers(u), "Range": f"bytes={lo}-{hi}"},
+                            stream=True,
                             timeout=(6.0, 14.0),
-                        )
-                        if r.status_code in (429, 503):
-                            with self.cond:
-                                self.cooldown_until = max(self.cooldown_until, time.monotonic() + 1.5)
-                            raise RuntimeError(f"HTTP {r.status_code}")
-                        if r.status_code not in (200, 206):
-                            raise RuntimeError(f"HTTP {r.status_code}")
-                        raw_body = r.content
+                        ) as r:
+                            if r.status_code in (429, 503):
+                                with self.cond:
+                                    self.cooldown_until = max(self.cooldown_until, time.monotonic() + 1.5)
+                                raise RuntimeError(f"HTTP {r.status_code}")
+                            if r.status_code not in (200, 206):
+                                raise RuntimeError(f"HTTP {r.status_code}")
+                            # Stream chunk with hard 25s wall-clock cap + slow-mirror cutoff (<16 KB/s after 5s)
+                            # so a trickling mirror sending 1 byte/sec can NEVER stall a worker!
+                            t_ch0 = time.monotonic()
+                            buf = bytearray()
+                            for piece in r.iter_content(chunk_size=65536):
+                                if self.stop_flag or fstate.failed or fstate.terminal or ci in fstate.done_chunks:
+                                    break
+                                if piece:
+                                    buf.extend(piece)
+                                ch_elapsed = time.monotonic() - t_ch0
+                                if ch_elapsed >= 25.0:
+                                    raise RuntimeError(f"分片总耗时超时 ({ch_elapsed:.1f}s) 切换镜像")
+                                if ch_elapsed >= 5.0 and (len(buf) / ch_elapsed) < 16384.0:
+                                    raise RuntimeError(
+                                        f"分片镜像过慢 ({len(buf) / ch_elapsed / 1024:.1f} KB/s) 自动切换镜像"
+                                    )
+                            raw_body = bytes(buf)
                         if len(raw_body) == expected_len:
                             data = raw_body
                             break
