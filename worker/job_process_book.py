@@ -246,6 +246,10 @@ def main() -> int:
                 raise RuntimeError("Missing chapter or sentence audio stage result")
             if ch_res.missing_source > 0:
                 raise RuntimeError(f"Missing {ch_res.missing_source} chapter audio source(s): {ch_res.warnings[:5]}")
+            if ch_res.normalized_ok < ch_res.total_expected:
+                raise RuntimeError(
+                    f"Chapter render incomplete ({ch_res.normalized_ok}/{ch_res.total_expected}): {ch_res.warnings[:5]}"
+                )
             if sent_res.failed > 0:
                 raise RuntimeError(f"Failed {sent_res.failed} sentence slice(s): {sent_res.errors[:5]}")
 
