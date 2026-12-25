@@ -193,13 +193,119 @@ def _build_raw_dl_headers(url: str) -> dict[str, str]:
     return headers
 
 
-# Motrix / aria2c 同款高速多镜像 HTTP Range 分片下载配置（纯 I/O 并发，几乎不占 CPU，桌面保持流畅）
-RAW_DL_TOTAL_CONNECTIONS = max(8, int(os.getenv("BP_DL_CONNECTIONS", "64") or "64"))
-RAW_DL_CHUNK_BYTES = 256 * 1024       # 256 KB 分片（实测 64 并发双镜像达 1.16+ MB/s、0 重试）
+# Motrix / aria2c 同款高速自适应多镜像 HTTP Range 分片下载配置（纯 I/O 并发，几乎不占 CPU）
+# 默认 16 并发连接：避免 20 台 Actions Runner 同时打 Archive.org（20×64=1280 连接）触发全局 429/503 与 64KB/s 限流
+RAW_DL_TOTAL_CONNECTIONS = max(4, int(os.getenv("BP_DL_CONNECTIONS", "16") or "16"))
+RAW_DL_CHUNK_BYTES = 512 * 1024       # 512 KB 分片：请求数减半降限流概率，同时 2.5s 即可识别 64KB/s 慢节点并切换
 RAW_DL_MIN_RANGE_BYTES = 1024 * 1024  # >= 1 MB 启用多线程 Range 分片，小文件单流直下
-RAW_DL_HEDGE_DELAY_SEC = 4.5          # 长尾竞速阈值：末段分片超 4.5s 未返则用空闲连接在备镜像竞速
+RAW_DL_HEDGE_DELAY_SEC = 3.0          # 长尾竞速阈值：末段分片超 3.0s 未返则用空闲连接在备镜像竞速
+RAW_DL_SLOW_HOST_CHECK_SEC = 2.5      # 慢镜像探测窗口（仅在存在更快或未测镜像时才主动切换，避免全站限流时重连风暴）
+RAW_DL_SLOW_HOST_MIN_BPS = 120 * 1024 # < 120 KB/s 视为被限速的 tarpit 节点（如 Archive.org 64KB/s 限速节点）
+RAW_DL_DEAD_CHUNK_CHECK_SEC = 6.0     # 无备镜像兜底：单分片持续 < 16 KB/s 视作假死
+RAW_DL_DEAD_CHUNK_MIN_BPS = 16 * 1024
 _CONTENT_RANGE_RE = re.compile(r"bytes\s+\d+-\d+/(\d+)", re.IGNORECASE)
 _ARCHIVE_DL_URL_RE = re.compile(r"https?://(?:www\.)?archive\.org/download/([^/]+)/(.+)", re.IGNORECASE)
+
+
+class _MirrorHealthTracker:
+    """线程安全的镜像健康评分器：按域名维护 EWMA 吞吐速度与冷却时间，自动绕开 64KB/s 限速节点。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._ewma_bps: dict[str, float] = {}
+        self._cooldown_until: dict[str, float] = {}
+
+    @staticmethod
+    def _host_of(url: str) -> str:
+        try:
+            return urllib.parse.urlsplit(url).netloc.lower()
+        except Exception:
+            return ""
+
+    def record_sample(self, url: str, nbytes: int, elapsed_sec: float) -> None:
+        h = self._host_of(url)
+        if not h or nbytes <= 0 or elapsed_sec <= 0.005:
+            return
+        bps = nbytes / elapsed_sec
+        with self._lock:
+            prev = self._ewma_bps.get(h)
+            self._ewma_bps[h] = bps if prev is None else (0.7 * prev + 0.3 * bps)
+
+    def record_slow(self, url: str, bps: float) -> None:
+        h = self._host_of(url)
+        if not h:
+            return
+        with self._lock:
+            prev = self._ewma_bps.get(h)
+            capped = max(1024.0, float(bps))
+            self._ewma_bps[h] = capped if prev is None else min(prev * 0.5, 0.5 * prev + 0.5 * capped)
+            # 短暂避开该慢节点 20 秒，让主力分片涌向健康镜像；若全镜像均慢仍会自动兜底使用
+            self._cooldown_until[h] = max(self._cooldown_until.get(h, 0.0), time.monotonic() + 20.0)
+
+    def record_error(self, url: str, rate_limited: bool = False) -> None:
+        h = self._host_of(url)
+        if not h:
+            return
+        cd = 20.0 if rate_limited else 5.0
+        with self._lock:
+            self._cooldown_until[h] = max(self._cooldown_until.get(h, 0.0), time.monotonic() + cd)
+
+    def has_better_mirror(self, current_url: str, mirrors: list[str], cur_bps: float) -> bool:
+        cur_h = self._host_of(current_url)
+        now = time.monotonic()
+        with self._lock:
+            for m in mirrors:
+                mh = self._host_of(m)
+                if not mh or mh == cur_h:
+                    continue
+                if self._cooldown_until.get(mh, 0.0) > now:
+                    continue
+                mbps = self._ewma_bps.get(mh)
+                if mbps is None:
+                    return True  # 未测过的备用镜像，值得试探
+                if mbps >= max(cur_bps * 1.8, 250.0 * 1024.0):
+                    return True
+        return False
+
+    def pick_mirror(
+        self,
+        mirrors: list[str],
+        wid: int,
+        attempt: int,
+        exclude_hosts: set[str] | None = None,
+    ) -> str:
+        if not mirrors:
+            return ""
+        if len(mirrors) == 1:
+            return mirrors[0]
+        now = time.monotonic()
+        ex = exclude_hosts or set()
+        with self._lock:
+            candidates = [m for m in mirrors if self._host_of(m) not in ex]
+            if not candidates:
+                candidates = list(mirrors)
+            healthy = [m for m in candidates if self._cooldown_until.get(self._host_of(m), 0.0) <= now]
+            pool = healthy if healthy else candidates
+            if len(pool) == 1:
+                return pool[0]
+            # 优先分散探索尚未测速的镜像，避免冷启动时所有连接挤在首个慢节点上
+            untested = [m for m in pool if self._host_of(m) not in self._ewma_bps]
+            if untested and (attempt > 0 or len(untested) == len(pool) or random.random() < 0.35):
+                return untested[(wid + attempt) % len(untested)]
+            # 85% 走当前最快镜像，15% 探测次优镜像以便节点恢复时自动切回
+            ranked = sorted(pool, key=lambda m: self._ewma_bps.get(self._host_of(m), 0.0), reverse=True)
+            if attempt == 0 and random.random() < 0.85:
+                return ranked[0]
+            if len(ranked) > 1 and attempt > 0:
+                return ranked[attempt % len(ranked)]
+            return ranked[random.randrange(len(ranked))]
+
+    def format_summary(self) -> str:
+        with self._lock:
+            if not self._ewma_bps:
+                return ""
+            items = sorted(self._ewma_bps.items(), key=lambda kv: kv[1], reverse=True)
+            return ", ".join(f"{h}={bps / 1048576.0:.2f}MB/s" for h, bps in items[:5])
 
 
 def _create_http_session(pool_size: int = 8):
@@ -273,16 +379,23 @@ class _ArchiveMirrorResolver:
             def _fetch_edge() -> None:
                 es = _create_http_session(pool_size=2) or sess
                 try:
-                    rp = es.get(
+                    with es.get(
                         url,
                         headers={**_build_raw_dl_headers(url), "Range": "bytes=0-0"},
                         timeout=(5.0, 10.0),
                         allow_redirects=True,
-                    )
-                    if rp.status_code in (200, 206) and rp.url:
-                        idx_rel = rp.url.find(rel_path)
-                        if idx_rel > 0:
-                            edge_base_box.append(rp.url[:idx_rel])
+                        stream=True,
+                    ) as rp:
+                        if rp.status_code in (200, 206) and rp.url:
+                            idx_rel = rp.url.find(rel_path)
+                            if idx_rel > 0:
+                                edge_base_box.append(rp.url[:idx_rel])
+                            else:
+                                unq_url = urllib.parse.unquote(rp.url)
+                                unq_rel = urllib.parse.unquote(rel_path)
+                                idx_u = unq_url.find(unq_rel)
+                                if idx_u > 0:
+                                    edge_base_box.append(unq_url[:idx_u])
                 except Exception:
                     pass
 
@@ -516,6 +629,7 @@ class _BatchRangeDownloader:
         self._speed_samples: deque[tuple[float, int]] = deque()
         self._stat_lock = threading.Lock()
         self._t0 = time.monotonic()
+        self._mirror_health = _MirrorHealthTracker()
 
         self._workers: list[threading.Thread] = []
         self._prober_thread: threading.Thread | None = None
@@ -586,10 +700,12 @@ class _BatchRangeDownloader:
         fd, ft, bd, bt, spd = self.snapshot_stats()
         mb_done = bd / (1024 * 1024)
         spd_mb = spd / (1024 * 1024)
+        mh = self._mirror_health.format_summary()
+        mh_suf = f" | {mh}" if mh else ""
         if bt > 0:
             mb_tot = bt / (1024 * 1024)
-            return f"{fd}/{ft}章 {mb_done:.1f}/{mb_tot:.1f}MB {spd_mb:.2f}MB/s"
-        return f"{fd}/{ft}章 {mb_done:.1f}MB {spd_mb:.2f}MB/s"
+            return f"{fd}/{ft}章 {mb_done:.1f}/{mb_tot:.1f}MB {spd_mb:.2f}MB/s{mh_suf}"
+        return f"{fd}/{ft}章 {mb_done:.1f}MB {spd_mb:.2f}MB/s{mh_suf}"
 
     def _fail_file(self, fstate: _RangeFileState, exc: Exception) -> None:
         if fstate.terminal:
@@ -795,23 +911,27 @@ class _BatchRangeDownloader:
                         self._fail_file(fstate, exc)
                     continue
 
-                # HTTP Range 256 KB 分片拉取（多镜像轮换 + 断流分片级重试）
+                # HTTP Range 512 KB 分片拉取（自适应多镜像健康评分 + 绕开 64KB/s 慢节点 + 断流分片级重试）
                 ci: int = task["ci"]
                 lo: int = task["lo"]
                 hi: int = task["hi"]
                 expected_len = hi - lo + 1
-                mirror_off: int = int(task.get("mirror_off", 0))
                 is_hedge: bool = bool(task.get("is_hedge", False))
                 mirrors = fstate.mirrors or [fstate.url]
                 max_attempts = 2 if is_hedge else 8
                 last_err: Exception | None = None
                 data: bytes | None = None
+                tried_hosts: set[str] = set()
 
                 for att in range(max_attempts):
                     if self.stop_flag or fstate.failed or fstate.terminal or ci in fstate.done_chunks:
                         break
-                    u = mirrors[(wid + mirror_off + att) % len(mirrors)]
+                    u = self._mirror_health.pick_mirror(mirrors, wid, att, exclude_hosts=tried_hosts if att > 0 else None)
+                    cur_host = self._mirror_health._host_of(u)
+                    if cur_host:
+                        tried_hosts.add(cur_host)
                     try:
+                        t_ch0 = time.monotonic()
                         with sess.get(
                             u,
                             headers={**_build_raw_dl_headers(u), "Range": f"bytes={lo}-{hi}"},
@@ -819,14 +939,18 @@ class _BatchRangeDownloader:
                             timeout=(6.0, 14.0),
                         ) as r:
                             if r.status_code in (429, 503):
+                                self._mirror_health.record_error(u, rate_limited=True)
                                 with self.cond:
-                                    self.cooldown_until = max(self.cooldown_until, time.monotonic() + 1.5)
+                                    self.cooldown_until = max(self.cooldown_until, time.monotonic() + 1.0)
                                 raise RuntimeError(f"HTTP {r.status_code}")
                             if r.status_code not in (200, 206):
+                                self._mirror_health.record_error(u, rate_limited=False)
                                 raise RuntimeError(f"HTTP {r.status_code}")
-                            # Stream chunk with hard 25s wall-clock cap + slow-mirror cutoff (<16 KB/s after 5s)
-                            # so a trickling mirror sending 1 byte/sec can NEVER stall a worker!
-                            t_ch0 = time.monotonic()
+                            # 防 OOM：若代理忽略 Range 返回整个大文件（200 OK 且远大于当前分片），立即中止避免爆内存
+                            if r.status_code == 200:
+                                cl_hdr = r.headers.get("Content-Length") or ""
+                                if cl_hdr.isdigit() and int(cl_hdr) > expected_len + 1048576:
+                                    raise RuntimeError(f"镜像忽略 Range 返回全文件 ({cl_hdr} bytes)")
                             buf = bytearray()
                             for piece in r.iter_content(chunk_size=65536):
                                 if self.stop_flag or fstate.failed or fstate.terminal or ci in fstate.done_chunks:
@@ -835,23 +959,40 @@ class _BatchRangeDownloader:
                                     buf.extend(piece)
                                 ch_elapsed = time.monotonic() - t_ch0
                                 if ch_elapsed >= 25.0:
+                                    self._mirror_health.record_slow(u, len(buf) / max(0.01, ch_elapsed))
                                     raise RuntimeError(f"分片总耗时超时 ({ch_elapsed:.1f}s) 切换镜像")
-                                if ch_elapsed >= 5.0 and (len(buf) / ch_elapsed) < 16384.0:
+                                cur_bps = len(buf) / max(0.01, ch_elapsed)
+                                # 仅当存在更快或未测的备镜像时才主动切断慢节点（如 64KB/s tarpit），避免全站限流时制造重连风暴
+                                if (
+                                    ch_elapsed >= RAW_DL_SLOW_HOST_CHECK_SEC
+                                    and cur_bps < RAW_DL_SLOW_HOST_MIN_BPS
+                                    and self._mirror_health.has_better_mirror(u, mirrors, cur_bps)
+                                ):
+                                    self._mirror_health.record_slow(u, cur_bps)
                                     raise RuntimeError(
-                                        f"分片镜像过慢 ({len(buf) / ch_elapsed / 1024:.1f} KB/s) 自动切换镜像"
+                                        f"分片节点被限速 ({cur_bps / 1024:.1f} KB/s)，切向更快镜像"
+                                    )
+                                if ch_elapsed >= RAW_DL_DEAD_CHUNK_CHECK_SEC and cur_bps < RAW_DL_DEAD_CHUNK_MIN_BPS:
+                                    self._mirror_health.record_slow(u, cur_bps)
+                                    raise RuntimeError(
+                                        f"分片镜像假死 ({cur_bps / 1024:.1f} KB/s) 自动切换镜像"
                                     )
                             raw_body = bytes(buf)
+                        ch_dt = max(0.005, time.monotonic() - t_ch0)
                         if len(raw_body) == expected_len:
+                            self._mirror_health.record_sample(u, len(raw_body), ch_dt)
                             data = raw_body
                             break
                         if r.status_code == 200 and len(raw_body) >= hi + 1:
+                            self._mirror_health.record_sample(u, len(raw_body), ch_dt)
                             data = raw_body[lo : hi + 1]
                             break
+                        self._mirror_health.record_error(u, rate_limited=False)
                         raise RuntimeError(f"分片字节不完整 ({len(raw_body)} != {expected_len})")
                     except Exception as exc:
                         last_err = exc
                         if att + 1 < max_attempts:
-                            time.sleep(min(8.0, 0.5 * (1.7 ** att) + random.uniform(0.05, 0.3)))
+                            time.sleep(min(6.0, 0.25 * (1.7 ** att) + random.uniform(0.05, 0.25)))
 
                 if fstate.failed or fstate.terminal or ci in fstate.done_chunks:
                     continue
@@ -953,7 +1094,7 @@ def _download_one_raw_audio(url: str, dst: Path, retries: int = 4, timeout: floa
     fut: Future[Path] = Future()
     dl = _BatchRangeDownloader(
         [(dst.name, url, dst, fut)],
-        max_connections=min(32, RAW_DL_TOTAL_CONNECTIONS),
+        max_connections=min(16, RAW_DL_TOTAL_CONNECTIONS),
     )
     dl.start()
     try:
