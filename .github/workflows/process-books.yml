@@ -1,0 +1,90 @@
+name: Process Audiobook Batch
+
+on:
+  repository_dispatch:
+    types: [book_batch_ready]
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Job ID stored in private R2 (pending/<job_id>/ or archive/kaggle_raw/<job_id>/)"
+        required: true
+        type: string
+      book_filter:
+        description: "Optional comma-separated book_id or book_id__vN for single-book rerun (leave empty for whole batch)"
+        required: false
+        type: string
+        default: ""
+      force_overwrite:
+        description: "Force overwrite existing audio objects in static R2 and purge CDN cache"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: book-pipeline-${{ github.event.client_payload.job_id || github.event.inputs.job_id || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  JOB_ID: ${{ github.event.client_payload.job_id || github.event.inputs.job_id }}
+  BOOK_FILTER: ${{ github.event.client_payload.book_filter || github.event.inputs.book_filter || '' }}
+  FORCE_OVERWRITE: ${{ github.event.inputs.force_overwrite || 'false' }}
+  R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  R2_STATIC_BUCKET_NAME: ${{ secrets.R2_STATIC_BUCKET_NAME }}
+  R2_STATIC_PUBLIC_DOMAIN: ${{ secrets.R2_STATIC_PUBLIC_DOMAIN }}
+  R2_PRIVATE_BUCKET_NAME: ${{ secrets.R2_PRIVATE_BUCKET_NAME }}
+  MEDIA_MD5_SALT: ${{ secrets.MEDIA_MD5_SALT }}
+  CF_ZONE_ID: ${{ secrets.CF_ZONE_ID }}
+  CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/ls-audio-worker:latest
+    outputs:
+      has_items: ${{ steps.prep.outputs.has_items }}
+      matrix: ${{ steps.prep.outputs.matrix }}
+      source_prefix: ${{ steps.prep.outputs.source_prefix }}
+    steps:
+      - name: Run prepare stage (SHA256 + deduplicated spaCy + LPT matrix)
+        id: prep
+        run: python -u /app/worker/job_prepare.py
+
+  process-audio:
+    needs: prepare
+    if: needs.prepare.outputs.has_items == 'true'
+    runs-on: ubuntu-latest
+    # Soft cap 5.5h safely inside GitHub Actions 6h per-job hard limit
+    timeout-minutes: 330
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/ls-audio-worker:latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    env:
+      BOOK_ID: ${{ matrix.book_id }}
+      AUDIO_VERSION: ${{ matrix.audio_version }}
+      BOOK_KEY: ${{ matrix.book_key }}
+      DIR_NAME: ${{ matrix.dir_name }}
+      OVERWRITE_AUDIO: ${{ matrix.overwrite_audio }}
+      SOURCE_PREFIX: ${{ needs.prepare.outputs.source_prefix }}
+      AUDIO_WORKERS: "4"
+      BP_SLICE_WORKERS: "6"
+    steps:
+      - name: Process ${{ matrix.book_key }} (adaptive denoise + 2-pass loudnorm + slice + upload)
+        run: python -u /app/worker/job_process_book.py
+
+  aggregate:
+    needs: [prepare, process-audio]
+    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.has_items == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/ls-audio-worker:latest
+    steps:
+      - name: Aggregate results, transfer covers, package _books.zip, archive permanently
+        run: python -u /app/worker/job_aggregate.py

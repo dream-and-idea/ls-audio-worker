@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.env
+*.json
+*.zip
+*.m4a
+*.webp
+*.png
+*.jpg
+!requirements.txt
