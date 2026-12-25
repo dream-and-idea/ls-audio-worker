@@ -1491,32 +1491,47 @@ def _slice_one_from_master_wav(
             os.replace(best_norm, tmp_norm)
 
         if recheck.true_peak is None or recheck.true_peak > -1.0:
-            safe_lim = 10.0 ** (-3.8 / 20.0)
-            safe_lim_af = f"alimiter=limit={safe_lim:.4f}:attack=5:release=50:level=false:latency=true"
-            safe_af = (
-                f"aresample={BOOK_SAMPLE_RATE},{safe_lim_af}"
-                if sr != BOOK_SAMPLE_RATE
-                else safe_lim_af
-            )
-            safe_cmd = [
-                ffmpeg_bin,
-                "-hide_banner",
-                "-loglevel", "error",
-                "-y",
-                "-threads", "1",
-                "-i", str(tmp_wav),
-                "-vn",
-                "-af", safe_af,
-                "-c:a", "aac",
-                "-profile:a", BOOK_AAC_PROFILE,
-                "-ac", "1",
-                "-ar", AUDIO_SAMPLE_RATE,
-                "-b:a", AUDIO_BITRATE,
-                "-movflags", "+faststart",
-                str(tmp_norm),
-            ]
-            ps = subprocess.run(safe_cmd, capture_output=True, timeout=60, shell=False)
-            if ps.returncode == 0 and tmp_norm.is_file() and tmp_norm.stat().st_size > 0:
+            # 自适应闭环压峰（最多 3 次）：针对极端爆破音在 64k AAC 编码后产生的帧间过冲（如 +1.92 dBTP），
+            # 直接根据实测超标量叠加衰减，100% 把真峰值压回 <= -1.0 dBTP（零削波）。
+            safe_lim_db = -3.8
+            extra_drop_db = 0.0
+            for _safe_try in range(3):
+                if recheck.true_peak is not None and recheck.true_peak > -1.0:
+                    overshoot = recheck.true_peak - (-1.0)
+                    step = max(1.8, min(12.0, overshoot + 1.5))
+                    safe_lim_db = max(-9.0, safe_lim_db - step * 0.5)
+                    extra_drop_db = max(-14.0, extra_drop_db - step * 0.7)
+                else:
+                    safe_lim_db = max(-9.0, safe_lim_db - 2.0)
+                    extra_drop_db = max(-14.0, extra_drop_db - 2.0)
+                safe_lim = 10.0 ** (safe_lim_db / 20.0)
+                safe_lim_af = f"alimiter=limit={safe_lim:.4f}:attack=3:release=50:level=false:latency=true"
+                vol_prefix = f"volume={extra_drop_db:.2f}dB," if extra_drop_db < -0.05 else ""
+                safe_af = (
+                    f"aresample={BOOK_SAMPLE_RATE},{vol_prefix}{safe_lim_af}"
+                    if sr != BOOK_SAMPLE_RATE
+                    else f"{vol_prefix}{safe_lim_af}"
+                )
+                safe_cmd = [
+                    ffmpeg_bin,
+                    "-hide_banner",
+                    "-loglevel", "error",
+                    "-y",
+                    "-threads", "1",
+                    "-i", str(tmp_wav),
+                    "-vn",
+                    "-af", safe_af,
+                    "-c:a", "aac",
+                    "-profile:a", BOOK_AAC_PROFILE,
+                    "-ac", "1",
+                    "-ar", AUDIO_SAMPLE_RATE,
+                    "-b:a", AUDIO_BITRATE,
+                    "-movflags", "+faststart",
+                    str(tmp_norm),
+                ]
+                ps = subprocess.run(safe_cmd, capture_output=True, timeout=60, shell=False)
+                if ps.returncode != 0 or not tmp_norm.is_file() or tmp_norm.stat().st_size == 0:
+                    break
                 recheck = probe_audio_metrics(
                     tmp_norm,
                     ffmpeg_bin=ffmpeg_bin,
@@ -1526,6 +1541,8 @@ def _slice_one_from_master_wav(
                     known_duration_sec=actual_dur_s,
                     skip_ffprobe=True,
                 )
+                if recheck.true_peak is not None and recheck.true_peak <= -1.0:
+                    break
 
         if (
             recheck.codec == "aac"

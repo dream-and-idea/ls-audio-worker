@@ -915,7 +915,7 @@ def render_chapter_from_raw_sources(
                     lim_db = -2.8
                     prev_lufs: float | None = None
                     plateau_hits = 0
-                    for attempt_idx in range(6):
+                    for attempt_idx in range(4):
                         if attempt_idx > 0:
                             tp_ok = m.true_peak is not None and m.true_peak <= MAX_TRUE_PEAK_DBTP
                             if m.true_peak is not None and m.true_peak > MAX_TRUE_PEAK_DBTP:
