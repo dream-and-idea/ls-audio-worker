@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -221,6 +222,98 @@ def _notify_backend_webhook(manifest_key: str, job_id: str) -> dict[str, Any]:
         return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
 
 
+_ARCHIVE_ORG_ID_RE = re.compile(
+    r"https?://(?:www\.)?archive\.org/(?:details|download|compress)/([^/?#]+)",
+    re.IGNORECASE,
+)
+_EVIDENCE_META_KEYS = (
+    "identifier",
+    "title",
+    "creator",
+    "date",
+    "publicdate",
+    "addeddate",
+    "runtime",
+    "description",
+    "subject",
+    "language",
+    "licenseurl",
+    "collection",
+)
+
+
+def _extract_archive_org_id(audio_url: str) -> str:
+    m = _ARCHIVE_ORG_ID_RE.search(str(audio_url or "").strip())
+    return m.group(1).strip() if m else ""
+
+
+def _fetch_archive_org_metadata(archive_id: str) -> dict[str, Any]:
+    """Fetch trimmed Archive.org metadata snapshot for copyright evidence (best-effort, never blocks aggregation)."""
+    if not archive_id:
+        return {}
+    url = f"https://archive.org/metadata/{archive_id}"
+    try:
+        resp = requests.get(url, timeout=15, headers={"User-Agent": "LS-BookFactory/1.0"})
+        if resp.status_code != 200:
+            print(f"[WARN] Archive.org metadata HTTP {resp.status_code} for {archive_id}")
+            return {}
+        raw_meta = (resp.json() or {}).get("metadata") or {}
+        if not isinstance(raw_meta, dict):
+            return {}
+        return {k: raw_meta[k] for k in _EVIDENCE_META_KEYS if k in raw_meta and raw_meta[k] not in (None, "", [])}
+    except Exception as exc:
+        print(f"[WARN] Archive.org metadata fetch failed for {archive_id}: {type(exc).__name__}: {exc}")
+        return {}
+
+
+def _build_license_evidence(
+    *,
+    job_id: str,
+    book_id: str,
+    audio_version: str,
+    audio_meta: dict[str, Any],
+) -> tuple[dict[str, Any], str, str]:
+    """Build permanent license_evidence.json and auto-fill missing recorded_date / license_url from Archive.org."""
+    audio_url = str(audio_meta.get("audio_url") or "").strip()
+    archive_id = _extract_archive_org_id(audio_url)
+    snapshot = _fetch_archive_org_metadata(archive_id) if archive_id else {}
+
+    recorded_date = str(audio_meta.get("recorded_date") or "").strip()[:32]
+    if not recorded_date:
+        raw_date = snapshot.get("date")
+        if isinstance(raw_date, list):
+            raw_date = raw_date[0] if raw_date else ""
+        if raw_date:
+            recorded_date = str(raw_date).strip()[:32]
+
+    license_url = str(audio_meta.get("license_url") or "").strip()[:300]
+    if not license_url:
+        raw_lurl = snapshot.get("licenseurl")
+        if isinstance(raw_lurl, list):
+            raw_lurl = raw_lurl[0] if raw_lurl else ""
+        if raw_lurl:
+            license_url = str(raw_lurl).strip()[:300]
+
+    evidence = {
+        "schema_version": 1,
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "job_id": job_id,
+        "book_id": book_id,
+        "audio_version": audio_version,
+        "audio_source": str(audio_meta.get("audio_source") or ""),
+        "audio_url": audio_url,
+        "archive_id": archive_id,
+        "narrator": str(audio_meta.get("narrator") or ""),
+        "reader_type": str(audio_meta.get("reader_type") or "solo"),
+        "accent": str(audio_meta.get("accent") or ""),
+        "recorded_date": recorded_date,
+        "license": str(audio_meta.get("license") or ""),
+        "license_url": license_url,
+        "source_metadata_snapshot": snapshot,
+    }
+    return evidence, recorded_date, license_url
+
+
 def _write_step_summary(summary: dict[str, Any]) -> None:
     path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
     if not path:
@@ -323,6 +416,12 @@ def main() -> int:
                 av = str(r_data["audio_version"])
                 av_prefix = f"books/{bid}/audio_versions/{av}"
                 audio_meta = dict(r_data.get("audio_meta") or {})
+                license_evidence, resolved_rec_date, resolved_license_url = _build_license_evidence(
+                    job_id=job_id,
+                    book_id=bid,
+                    audio_version=av,
+                    audio_meta=audio_meta,
+                )
                 av_manifest = {
                     "schema_version": 1,
                     "book_id": bid,
@@ -334,13 +433,16 @@ def main() -> int:
                     "accent": str(audio_meta.get("accent") or ""),
                     "audio_source": str(audio_meta.get("audio_source") or ""),
                     "audio_url": str(audio_meta.get("audio_url") or ""),
+                    "recorded_date": resolved_rec_date,
                     "license": str(audio_meta.get("license") or ""),
+                    "license_url": resolved_license_url,
                     "notes": str(audio_meta.get("notes") or ""),
                     "total_duration_ms": int(r_data.get("total_duration_ms") or 0),
                     "job_id": job_id,
                     "chapters": list(r_data.get("chapter_manifest_rows") or []),
                 }
                 r2_put_json(client, priv_bucket, f"{av_prefix}/manifest.json", av_manifest)
+                r2_put_json(client, priv_bucket, f"{av_prefix}/license_evidence.json", license_evidence)
                 r2_put_json(client, priv_bucket, f"{av_prefix}/report.json", r_data)
                 if b_tl_dir.is_dir():
                     r2_upload_directory(client, priv_bucket, b_tl_dir, f"{av_prefix}/chapters", workers=16)

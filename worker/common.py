@@ -25,7 +25,9 @@ AUDIO_ATTR_KEYS = (
     "reader_type",
     "audio_source",
     "audio_url",
+    "recorded_date",
     "license",
+    "license_url",
     "notes",
 )
 _BOOK_AUDIO_VERSION_RE = re.compile(r"^v[1-9]\d*$")
