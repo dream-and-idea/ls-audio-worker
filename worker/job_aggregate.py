@@ -293,6 +293,8 @@ def _build_license_evidence(
             raw_lurl = raw_lurl[0] if raw_lurl else ""
         if raw_lurl:
             license_url = str(raw_lurl).strip()[:300]
+    if license_url.lower().startswith("http://creativecommons.org/"):
+        license_url = "https://" + license_url[len("http://"):]
 
     evidence = {
         "schema_version": 1,
