@@ -23,6 +23,7 @@ AUDIO_ATTR_KEYS = (
     "label_en",
     "accent",
     "reader_type",
+    "gender",
     "audio_source",
     "audio_url",
     "recorded_date",
