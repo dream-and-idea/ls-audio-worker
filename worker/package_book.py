@@ -171,7 +171,7 @@ def validate_and_collect_book(
         if not isinstance(raw_author_tran, dict):
             errors.append("book.json.author_tran_zh 必须是对象")
         else:
-            for tk in ("zh_CN", "zh_TW"):
+            for tk in ("zh_cn", "zh_tw"):
                 tv = raw_author_tran.get(tk)
                 if tv is not None and (not isinstance(tv, str) or len(tv.strip()) > 255):
                     errors.append(f"book.json.author_tran_zh.{tk} 必须是长度 ≤ 255 的字符串")
@@ -186,7 +186,7 @@ def validate_and_collect_book(
         trv = book_meta.get(tran_field)
         if trv is not None:
             if isinstance(trv, dict):
-                for tk in ("zh_CN", "zh_TW"):
+                for tk in ("zh_cn", "zh_tw"):
                     subv = trv.get(tk)
                     if subv is not None and not isinstance(subv, str):
                         errors.append(f"book.json.{tran_field}.{tk} 必须是字符串")
