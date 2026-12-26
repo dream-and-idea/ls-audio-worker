@@ -430,6 +430,7 @@ def main() -> int:
                     "book_id": bid,
                     "version": av,
                     "label": str(audio_meta.get("label") or ""),
+                    "label_zh_tw": str(audio_meta.get("label_zh_tw") or ""),
                     "label_en": str(audio_meta.get("label_en") or ""),
                     "narrator": str(audio_meta.get("narrator") or ""),
                     "reader_type": str(audio_meta.get("reader_type") or "solo"),
