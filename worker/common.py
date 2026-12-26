@@ -19,7 +19,7 @@ COVER_SIZES = ("sm", "lg")
 DEFAULT_BOOK_AUDIO_VERSION = "v1"
 AUDIO_ATTR_KEYS = (
     "narrator",
-    "label",
+    "label_zh_cn",
     "label_zh_tw",
     "label_en",
     "accent",
