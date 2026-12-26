@@ -73,9 +73,9 @@ AUDIO_FADE_OUT_MS = 15      # 仅在句尾余量边缘做 15ms 柔和防爆音�
 AUDIO_BITRATE = BOOK_BITRATE
 AUDIO_SAMPLE_RATE = str(BOOK_SAMPLE_RATE)
 
-# 内存 BS.1770-4 快速通道安全带（相对后端 ±1.5 LU 验收范围留出 0.6 LU 双向安全冗余）
-_FAST_PASS_LUFS_TOL = 0.9   # [-14.9, -13.1] LUFS 直接走单次编码+限幅快速通道；超出则直入分支 A/B 补跑
-_FAST_PASS_MAX_PEAK = 0.724  # 约 -2.8 dBFS（与最新 -2.8 dB 限幅器一致）
+# 内存 BS.1770-4 快速通道安全带（直接对齐后端 ±1.5 LU 权威标准，单次编码仍自带 -2.8 dB 安全限幅保护）
+_FAST_PASS_LUFS_TOL = 1.5   # [-15.5, -12.5] LUFS 直接走单次编码+限幅快速通道；超出则直入分支 A/B 补跑
+_FAST_PASS_MAX_PEAK = 0.85  # 约 -1.4 dBFS（避免单采样点微越 -2.8 dBFS 被误踢返工；编码前仍过 -2.8 dB 限幅）
 
 _DL_SESSION_LOCAL = threading.local()
 
@@ -1303,8 +1303,8 @@ def _slice_one_from_master_wav(
     best_norm = dst_audio.with_suffix(".best.tmp.m4a")
 
     try:
-        # 快速通道：母带已降噪且本句响度稳居安全带 [-14.9, -13.1] LUFS（相对 ±1.5 LU 验收有 0.6 LU 余量），
-        # 直接 pipe 进单次 FFmpeg + -2.5 dB 安全限幅器直出 .m4a（1 个子进程，零二次有损，零 ffprobe）
+        # 快速通道：母带已降噪且本句响度稳居后端标准 [-15.5, -12.5] LUFS 内，
+        # 直接 pipe 进单次 FFmpeg + -2.8 dB 安全限幅器直出 .m4a（1 个子进程，零二次有损，零 ffprobe）
         in_safe_lufs = (
             pred_lufs is not None
             and (TARGET_LUFS - _FAST_PASS_LUFS_TOL) <= pred_lufs <= (TARGET_LUFS + _FAST_PASS_LUFS_TOL)
