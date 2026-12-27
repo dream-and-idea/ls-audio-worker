@@ -214,7 +214,11 @@ def main() -> int:
             target_resolved = target_dir.resolve()
             for sibling_bd in discover_book_dirs(extract_dir):
                 sib_resolved = sibling_bd.resolve()
-                if sib_resolved != target_resolved and target_resolved not in sib_resolved.parents:
+                if (
+                    sib_resolved != target_resolved
+                    and sib_resolved not in target_resolved.parents
+                    and target_resolved not in sib_resolved.parents
+                ):
                     shutil.rmtree(sibling_bd, ignore_errors=True)
 
             # Load optional audio attribution metadata from job_plan.json

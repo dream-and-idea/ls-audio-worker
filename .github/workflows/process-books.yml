@@ -46,6 +46,7 @@ jobs:
       image: ghcr.io/${{ github.repository_owner }}/ls-audio-worker:latest
     outputs:
       has_items: ${{ steps.prep.outputs.has_items }}
+      has_plan_items: ${{ steps.prep.outputs.has_plan_items }}
       matrix: ${{ steps.prep.outputs.matrix }}
       source_prefix: ${{ steps.prep.outputs.source_prefix }}
     steps:
@@ -80,7 +81,7 @@ jobs:
 
   aggregate:
     needs: [prepare, process-audio]
-    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.has_items == 'true'
+    if: always() && needs.prepare.result == 'success' && (needs.prepare.outputs.has_items == 'true' || needs.prepare.outputs.has_plan_items == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     container:

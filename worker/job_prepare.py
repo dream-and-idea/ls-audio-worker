@@ -168,6 +168,7 @@ def main() -> int:
         if not selected_dirs:
             print(f"[WARN] No books matched filter={sorted(book_filter)}")
             _write_gh_output("has_items", "false")
+            _write_gh_output("has_plan_items", "false")
             _write_gh_output("matrix", json.dumps({"include": []}))
             _write_gh_output("source_prefix", source_used)
             return 0
@@ -220,8 +221,13 @@ def main() -> int:
 
         rebuilding_v1_bids = {
             it["book_id"]
-            for it in valid_candidates
+            for it in all_candidates
             if it["audio_version"] == "v1" and it["overwrite_audio"]
+        }
+        failed_v1_rebuild_bids = rebuilding_v1_bids - {
+            it["book_id"]
+            for it in valid_candidates
+            if it["audio_version"] == "v1"
         }
 
         by_bid: dict[str, list[dict[str, Any]]] = {}
@@ -240,6 +246,27 @@ def main() -> int:
 
             for bid in sorted(by_bid.keys()):
                 ver_items = sorted(by_bid[bid], key=lambda x: parse_audio_version_num(x["audio_version"]))
+                if bid in failed_v1_rebuild_bids:
+                    err_msg = "v1_preflight_failed_skipping_secondary_versions"
+                    print(f"[FAIL] {bid}: {err_msg}")
+                    for sec_it in ver_items:
+                        r2_put_json(
+                            client,
+                            priv_bucket,
+                            f"staging/{job_id}/results/{sec_it['book_key']}/book_result.json",
+                            {
+                                "book_id": bid,
+                                "audio_version": sec_it["audio_version"],
+                                "book_key": sec_it["book_key"],
+                                "dir_name": sec_it["dir_name"],
+                                "title": str(sec_it["meta"].get("title") or bid),
+                                "status": "failed",
+                                "overwrite_audio": sec_it["overwrite_audio"],
+                                "error": err_msg,
+                                "total_sec": 0.0,
+                            },
+                        )
+                    continue
                 primary = ver_items[0]
                 primary_bd: Path = primary["bd"]
                 out_json = sent_dir / f"{bid}_word_book_sentences.json"
@@ -374,6 +401,7 @@ def main() -> int:
         if not matrix_entries:
             print("[WARN] No valid book-version jobs survived pre-flight validation.")
             _write_gh_output("has_items", "false")
+            _write_gh_output("has_plan_items", "true" if plan_items else "false")
             _write_gh_output("source_prefix", source_used)
             _write_gh_output("matrix", json.dumps({"include": []}))
             return 0
@@ -383,6 +411,7 @@ def main() -> int:
             print(f"  {idx:>2}. {it['book_key']} ({it['dir_name']}) ~{it['estimated_duration_sec']}s overwrite={it['overwrite_audio']}")
 
         _write_gh_output("has_items", "true")
+        _write_gh_output("has_plan_items", "true")
         _write_gh_output("source_prefix", source_used)
         _write_gh_output("matrix", json.dumps({"include": matrix_entries}, ensure_ascii=False))
     return 0

@@ -409,6 +409,7 @@ def main() -> int:
 
         book_rows: list[dict[str, Any]] = []
         ok_by_book_id: dict[str, list[tuple[int, dict[str, Any], Path, Path]]] = {}
+        overwritten_keys_by_bk: dict[str, list[str]] = {}
 
         for it in plan_items:
             bk = it["book_key"]
@@ -425,6 +426,10 @@ def main() -> int:
                 })
                 continue
             r_data = json.loads(res_file.read_text(encoding="utf-8"))
+            ovw_keys = [str(k) for k in (r_data.pop("overwritten_keys", None) or []) if str(k).strip()]
+            r_data["overwritten_keys_count"] = len(ovw_keys)
+            if ovw_keys:
+                overwritten_keys_by_bk[bk] = ovw_keys
             if r_data.get("status") == "ok":
                 b_json_dir = results_dir / bk / "book_json"
                 b_tl_dir = results_dir / bk / "timelines"
@@ -453,7 +458,7 @@ def main() -> int:
         package_errors: list[str] = []
         pure_text_root = td / "pure_text"
         validated_book_ids: list[str] = []
-        all_overwritten_keys: list[str] = []
+        all_overwritten_keys: list[str] = [k for ks in overwritten_keys_by_bk.values() for k in ks]
 
         for bid in sorted(ok_by_book_id.keys()):
             versions_sorted = sorted(ok_by_book_id[bid], key=lambda x: x[0])
@@ -539,7 +544,6 @@ def main() -> int:
                 cache_dir = b_json_dir / "cache"
                 if cache_dir.is_dir():
                     r2_upload_directory(client, priv_bucket, cache_dir, f"{av_prefix}/gpu_cache", workers=8)
-                all_overwritten_keys.extend(str(k) for k in (r_data.get("overwritten_keys") or []) if str(k).strip())
                 av_entries_for_manifest.append({
                     "version": av,
                     "manifest_key": f"{av_prefix}/manifest.json",
@@ -621,7 +625,7 @@ def main() -> int:
                 import_manifest_key,
                 job_id,
                 overwrite_audio=any_ovw,
-                force=bool(plan.get("book_filter")),
+                force=bool(plan.get("book_filter")) or any_ovw,
             )
             print(f"[WEBHOOK] {webhook_res}")
 
