@@ -296,7 +296,10 @@ def _passes_hard_filter(sent: dict[str, Any]) -> tuple[bool, str, int]:
     return True, text, word_count
 
 
-def load_and_filter_book_sentences(book_dir: Path) -> tuple[str, int, list[SentenceRecord], dict[str, SentenceRecord]]:
+def load_and_filter_book_sentences(
+    book_dir: Path,
+    allowed_sentence_ids: set[str] | None = None,
+) -> tuple[str, int, list[SentenceRecord], dict[str, SentenceRecord]]:
     book_json_path = book_dir / "book.json"
     if not book_json_path.is_file():
         raise FileNotFoundError(f"未找到 book.json: {book_json_path}")
@@ -319,6 +322,8 @@ def load_and_filter_book_sentences(book_dir: Path) -> tuple[str, int, list[Sente
     for ch in chapters:
         if not isinstance(ch, dict):
             continue
+        if bool(ch.get("low_quality")):
+            continue
         ch_idx = int(ch.get("chapter_index", 0))
         ch_id = str(ch.get("chapter_id", "")).strip() or f"{book_id}_c{ch_idx}"
         json_rel = str(ch.get("json_file", f"chapters/{ch_idx}.json"))
@@ -329,6 +334,8 @@ def load_and_filter_book_sentences(book_dir: Path) -> tuple[str, int, list[Sente
             continue
 
         ch_data = json.loads(ch_json_path.read_text(encoding="utf-8"))
+        if bool(ch_data.get("low_quality")):
+            continue
         for para in ch_data.get("paragraphs", []):
             if not isinstance(para, dict):
                 continue
@@ -340,6 +347,8 @@ def load_and_filter_book_sentences(book_dir: Path) -> tuple[str, int, list[Sente
                 if not ok:
                     continue
                 sid = str(sent["sentence_id"]).strip()
+                if allowed_sentence_ids is not None and sid not in allowed_sentence_ids:
+                    continue
                 rec = SentenceRecord(
                     book_id=book_id,
                     chapter_id=ch_id,
@@ -883,8 +892,12 @@ def run_extract_for_book(
     nlp: Any = None,
     spacy_model: str = "en_core_web_sm",
     max_per_word: int = 2,
+    allowed_sentence_ids: set[str] | None = None,
 ) -> ExtractResult:
-    book_id, total_sentences, qualified, sent_index = load_and_filter_book_sentences(book_dir)
+    book_id, total_sentences, qualified, sent_index = load_and_filter_book_sentences(
+        book_dir,
+        allowed_sentence_ids=allowed_sentence_ids,
+    )
     candidates = extract_candidates(
         sentences=qualified,
         vocab_map=vocab_map,

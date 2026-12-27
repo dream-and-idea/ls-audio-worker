@@ -209,6 +209,13 @@ def main() -> int:
                 safe_extract_zip(zp, extract_dir / zp.stem)
 
             target_dir = _find_target_book_dir(extract_dir, book_id, audio_version, dir_name)
+            # 立即释放 /dev/shm 与磁盘：删除原始压缩包与其他无关书籍目录
+            shutil.rmtree(raw_dir, ignore_errors=True)
+            target_resolved = target_dir.resolve()
+            for sibling_bd in discover_book_dirs(extract_dir):
+                sib_resolved = sibling_bd.resolve()
+                if sib_resolved != target_resolved and target_resolved not in sib_resolved.parents:
+                    shutil.rmtree(sibling_bd, ignore_errors=True)
 
             # Load optional audio attribution metadata from job_plan.json
             audio_meta: dict[str, Any] = {}
@@ -273,15 +280,15 @@ def main() -> int:
             if not upload_items:
                 raise RuntimeError("No .m4a files generated for upload")
 
-            # 5. 16-thread upload to public static bucket (CDN purge ONLY if overwrite replaced existing objects)
+            # 5. 16-thread upload to public static bucket (defer CDN purge to job_aggregate for centralized batching)
             t_up = time.monotonic()
-            up_new, up_ovw, up_skip, _ = r2_upload_media_map(
+            up_new, up_ovw, up_skip, overwritten_keys = r2_upload_media_map(
                 client,
                 static_bucket,
                 upload_items,
                 overwrite=overwrite_audio,
                 workers=16,
-                purge_cdn=True,
+                purge_cdn=False,
             )
             up_sec = round(time.monotonic() - t_up, 2)
             print(f"[R2] {book_key}: new={up_new} overwritten={up_ovw} skipped={up_skip} timelines_private={timelines_count} ({up_sec:.1f}s)")
@@ -325,6 +332,7 @@ def main() -> int:
                 "uploaded_new": up_new,
                 "uploaded_overwritten": up_ovw,
                 "uploaded_skipped": up_skip,
+                "overwritten_keys": overwritten_keys,
                 "denoise_stats": ch_res.denoise_stats,
                 "chapter_metrics": ch_res.chapter_metrics,
                 "audio_sec": audio_sec,

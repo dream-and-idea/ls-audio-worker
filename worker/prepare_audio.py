@@ -138,10 +138,11 @@ class AudioPrepareResult:
 
 
 def _clamp_chapter_json_to_duration(ch_data: dict[str, Any], dur_ms: int) -> None:
-    """本地渲染出真实 .m4a 时长后，钳位章内词/句/段时间戳，消除尾部越界。"""
+    """本地渲染出真实 .m4a 时长后，钳位章内词/句/段时间戳，消除尾部越界且不倒退重叠前句。"""
     if dur_ms <= 0:
         return
     ch_data["duration_ms"] = dur_ms
+    prev_sent_end_ms = 0
     for p in ch_data.get("paragraphs", []):
         if not isinstance(p, dict):
             continue
@@ -156,8 +157,12 @@ def _clamp_chapter_json_to_duration(ch_data: dict[str, Any], dur_ms: int) -> Non
                     w["e"] = dur_ms
                 if w.get("s", 0) > dur_ms:
                     w["s"] = dur_ms
+                prev_e = ws[idx_w - 1]["e"] if idx_w > 0 else prev_sent_end_ms
+                if w.get("s", 0) < prev_e:
+                    w["s"] = min(prev_e, dur_ms)
+                if w.get("e", 0) < w.get("s", 0):
+                    w["e"] = w["s"]
                 if w.get("e", 0) <= w.get("s", 0) and w.get("e", 0) >= 20:
-                    prev_e = ws[idx_w - 1]["e"] if idx_w > 0 else 0
                     if w["e"] - prev_e >= 10:
                         w["s"] = max(prev_e, w["e"] - min(20, w["e"] - prev_e))
             if ws:
@@ -165,9 +170,12 @@ def _clamp_chapter_json_to_duration(ch_data: dict[str, Any], dur_ms: int) -> Non
                 s["end_ms"] = min(ws[-1]["e"], dur_ms)
             else:
                 if isinstance(s.get("start_ms"), int):
-                    s["start_ms"] = min(s["start_ms"], dur_ms)
+                    s["start_ms"] = max(prev_sent_end_ms, min(s["start_ms"], dur_ms))
                 if isinstance(s.get("end_ms"), int):
-                    s["end_ms"] = min(s["end_ms"], dur_ms)
+                    s_st = s.get("start_ms", prev_sent_end_ms) if isinstance(s.get("start_ms"), int) else prev_sent_end_ms
+                    s["end_ms"] = max(s_st, min(s["end_ms"], dur_ms))
+            if isinstance(s.get("end_ms"), int):
+                prev_sent_end_ms = max(prev_sent_end_ms, s["end_ms"])
             if isinstance(s.get("start_ms"), int) and isinstance(s.get("end_ms"), int):
                 p_starts.append(s["start_ms"])
                 p_ends.append(s["end_ms"])
@@ -1592,6 +1600,7 @@ def stage_chapter_audios(
     workers: int | None = None,
     audio_version: str = DEFAULT_BOOK_AUDIO_VERSION,
     master_wav_dir: Path | None = None,
+    target_audio_rels: set[str] | None = None,
     on_chapter_rendered: Callable[[str, Path, Path | None, dict[str, Any]], None] | None = None,
 ) -> ChapterStageResult:
     """全核并发渲染 V55 纯 JSON 书籍的整章/附加页 .m4a 音频到 r2_media/book_audio/{book_id}/{version}/。
@@ -1793,7 +1802,11 @@ def stage_chapter_audios(
                     seg_paths.append((lp, s_ms, e_ms))
 
                 master_wav: Path | None = None
-                if master_wav_dir is not None and task["kind"] == "chapter":
+                if (
+                    master_wav_dir is not None
+                    and task["kind"] == "chapter"
+                    and (target_audio_rels is None or task["audio_rel"] in target_audio_rels)
+                ):
                     master_wav = master_wav_dir / f"{task['item_id']}.master.wav"
 
                 ok, msg, real_dur_ms, dn_info = render_chapter_from_raw_sources(
@@ -1848,6 +1861,25 @@ def stage_chapter_audios(
                     ticker_thread = threading.Thread(target=_dl_ticker, name=f"dl-tick-{book_id}", daemon=True)
                     ticker_thread.start()
 
+                # 源音频引用计数：某源 MP3 对应的所有章节渲染完成后立即删除，大幅降低 /dev/shm 峰值占用
+                raw_refcount: dict[str, int] = defaultdict(int)
+                for t in pending_render:
+                    for fn, _, _ in t["segs_meta"]:
+                        raw_refcount[Path(fn).name] += 1
+                raw_failed_names: set[str] = set()
+
+                def _release_raw_refs(t_obj: dict[str, Any], failed: bool) -> None:
+                    for fn, _, _ in t_obj["segs_meta"]:
+                        rname = Path(fn).name
+                        if failed:
+                            raw_failed_names.add(rname)
+                        raw_refcount[rname] -= 1
+                        if raw_refcount[rname] <= 0 and rname not in raw_failed_names:
+                            (raw_dir / rname).unlink(missing_ok=True)
+                            lp_rm = local_raw_map.get(rname)
+                            if lp_rm is not None and lp_rm.parent == raw_dir:
+                                lp_rm.unlink(missing_ok=True)
+
                 with ThreadPoolExecutor(max_workers=actual_workers) as cpu_pool:
                     fut_map = {cpu_pool.submit(_render_one_pipelined, t): t for t in pending_render}
                     done_r = 0
@@ -1856,6 +1888,7 @@ def stage_chapter_audios(
                         try:
                             task, real_dur_ms, master_wav = fut.result()
                         except Exception as ch_exc:
+                            _release_raw_refs(t_ref, failed=True)
                             err_s = f"{t_ref['item_id']}: {ch_exc}"
                             render_errors.append(err_s)
                             warnings.append(err_s)
@@ -1865,6 +1898,7 @@ def stage_chapter_audios(
                             else:
                                 print(f"  [渲染失败 {book_id}] {err_s}")
                             continue
+                        _release_raw_refs(task, failed=False)
                         normalized_ok += 1
                         done_r += 1
                         if real_dur_ms > 0:
@@ -2155,39 +2189,145 @@ def run_prepare_audio_for_book(
     ver = normalize_book_audio_version(audio_version)
 
     if include_chapters and include_sentences:
+        if unique_sentence_ids is not None:
+            all_unique_sids = list(unique_sentence_ids)
+        else:
+            if sentences_json is None:
+                raise ValueError("必须提供 sentences_json 或 unique_sentence_ids。")
+            all_unique_sids = load_unique_sentence_ids(sentences_json)
+
+        _, pre_index = build_sentence_audio_index(book_dir)
+        sids_by_audio: dict[str, list[str]] = defaultdict(list)
+        for sid in all_unique_sids:
+            sp = pre_index.get(sid)
+            if sp is not None:
+                sids_by_audio[sp.audio_file].append(sid)
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            raise RuntimeError("未在 PATH 中找到 ffmpeg，无法执行例句音频切片。")
+        ffprobe_bin = shutil.which("ffprobe")
+        out_sent_dir = r2_media_dir / "book_sentence_audio" / book_id / ver
+        out_sent_dir.mkdir(parents=True, exist_ok=True)
+
         with tempfile.TemporaryDirectory(prefix=f"bp_master_{book_id}_", dir=str(pick_scratch_root())) as master_td_s:
             master_td = Path(master_td_s)
-            master_wav_map: dict[str, Path] = {}
-            master_lock = threading.Lock()
+            stream_lock = threading.Lock()
+            streamed_sids: set[str] = set()
+            s_ok = 0
+            s_norm = 0
+            s_skip = 0
+            s_fail = 0
+            s_errors: list[str] = []
 
-            def _on_ch_ready(audio_rel: str, _dst: Path, master_wav: Path | None, _ch_data: dict[str, Any]) -> None:
-                if master_wav is not None and master_wav.is_file():
-                    with master_lock:
-                        master_wav_map[audio_rel] = master_wav
+            slice_workers = max(1, min(6, (workers or default_audio_workers()) + 2))
+            with ThreadPoolExecutor(max_workers=slice_workers) as slice_pool:
+                def _on_ch_ready(audio_rel: str, _dst: Path, master_wav: Path | None, ch_data: dict[str, Any]) -> None:
+                    nonlocal s_ok, s_norm, s_skip, s_fail
+                    try:
+                        target_sids = sids_by_audio.get(audio_rel)
+                        if not target_sids or master_wav is None or not master_wav.is_file():
+                            return
+                        fresh_specs = _extract_specs_from_ch_data(book_id, audio_rel, ch_data)
+                        jobs: list[tuple[str, SentenceAudioSpec, Path]] = []
+                        local_skip: list[str] = []
+                        for sid in target_sids:
+                            spec = fresh_specs.get(sid)
+                            if spec is None:
+                                continue
+                            dst_a = out_sent_dir / f"{md5_salted_id(salt, sid)}.m4a"
+                            if dst_a.is_file() and dst_a.stat().st_size > 0 and not overwrite:
+                                local_skip.append(sid)
+                                continue
+                            jobs.append((sid, spec, dst_a))
+                        if local_skip:
+                            with stream_lock:
+                                streamed_sids.update(local_skip)
+                                s_skip += len(local_skip)
+                        if jobs:
+                            futs = {
+                                slice_pool.submit(
+                                    _slice_one_from_master_wav,
+                                    ffmpeg_bin,
+                                    ffprobe_bin,
+                                    master_wav,
+                                    dst_a,
+                                    spec,
+                                    overwrite=overwrite,
+                                ): sid
+                                for sid, spec, dst_a in jobs
+                            }
+                            for f in as_completed(futs):
+                                sid = futs[f]
+                                st_code, st_msg = f.result()
+                                with stream_lock:
+                                    streamed_sids.add(sid)
+                                    if st_code == "ok":
+                                        s_ok += 1
+                                    elif st_code == "normalized":
+                                        s_ok += 1
+                                        s_norm += 1
+                                    elif st_code == "skipped":
+                                        s_skip += 1
+                                    else:
+                                        s_fail += 1
+                                        s_errors.append(f"{sid}: {st_msg}")
+                    finally:
+                        # 流式切完该章例句立刻释放无损母带 WAV，避免长书占爆 /dev/shm
+                        if master_wav is not None:
+                            master_wav.unlink(missing_ok=True)
 
-            ch_res = stage_chapter_audios(
-                book_dir=book_dir,
-                r2_media_dir=r2_media_dir,
-                salt=salt,
-                overwrite=overwrite,
-                workers=workers,
-                audio_version=ver,
-                master_wav_dir=master_td,
-                on_chapter_rendered=_on_ch_ready,
-            )
-            sent_res = slice_sentence_audios(
-                book_dir=book_dir,
-                r2_media_dir=r2_media_dir,
-                salt=salt,
-                sentences_json=sentences_json,
-                unique_sentence_ids=unique_sentence_ids,
-                sent_index=sent_index,
-                workers=workers,
-                overwrite=overwrite,
-                audio_source_map=ch_res.staged_audio_map,
-                master_wav_map=master_wav_map if master_wav_map else None,
-                audio_version=ver,
-            )
+                ch_res = stage_chapter_audios(
+                    book_dir=book_dir,
+                    r2_media_dir=r2_media_dir,
+                    salt=salt,
+                    overwrite=overwrite,
+                    workers=workers,
+                    audio_version=ver,
+                    master_wav_dir=master_td,
+                    target_audio_rels=set(sids_by_audio.keys()),
+                    on_chapter_rendered=_on_ch_ready,
+                )
+
+            remaining_sids = [sid for sid in all_unique_sids if sid not in streamed_sids]
+            if remaining_sids:
+                print(f"[INFO] [{book_id}] 流式直切完成 {len(streamed_sids)} 条，补切剩余 {len(remaining_sids)} 条...")
+                rem_res = slice_sentence_audios(
+                    book_dir=book_dir,
+                    r2_media_dir=r2_media_dir,
+                    salt=salt,
+                    sentences_json=sentences_json,
+                    unique_sentence_ids=remaining_sids,
+                    sent_index=sent_index,
+                    workers=workers,
+                    overwrite=overwrite,
+                    audio_source_map=ch_res.staged_audio_map,
+                    master_wav_map=None,
+                    audio_version=ver,
+                )
+                sent_res = SliceResult(
+                    book_id=book_id,
+                    total_unique=len(all_unique_sids),
+                    sliced_ok=s_ok + rem_res.sliced_ok,
+                    skipped_exists=s_skip + rem_res.skipped_exists,
+                    failed=s_fail + rem_res.failed,
+                    errors=[*s_errors, *rem_res.errors],
+                    out_book_dir=out_sent_dir,
+                    normalized_ok=s_norm + rem_res.normalized_ok,
+                    audio_version=ver,
+                )
+            else:
+                sent_res = SliceResult(
+                    book_id=book_id,
+                    total_unique=len(all_unique_sids),
+                    sliced_ok=s_ok,
+                    skipped_exists=s_skip,
+                    failed=s_fail,
+                    errors=s_errors,
+                    out_book_dir=out_sent_dir,
+                    normalized_ok=s_norm,
+                    audio_version=ver,
+                )
         return AudioPrepareResult(book_id=book_id, chapters=ch_res, sentences=sent_res, audio_version=ver)
 
     ch_res = (

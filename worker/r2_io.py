@@ -326,23 +326,33 @@ def purge_cloudflare_cache(keys: list[str]) -> tuple[int, list[str]]:
     headers = {"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"}
     purged = 0
     errors: list[str] = []
+    throttle_sec = 0.15 if len(urls) > PURGE_BATCH_SIZE * 5 else 0.0
     for i in range(0, len(urls), PURGE_BATCH_SIZE):
+        if i > 0 and throttle_sec > 0.0:
+            time.sleep(throttle_sec)
         chunk = urls[i : i + PURGE_BATCH_SIZE]
         ok = False
-        for attempt in range(1, 4):
+        for attempt in range(1, 5):
             try:
                 resp = requests.post(api_url, headers=headers, json={"files": chunk}, timeout=30)
                 if resp.status_code == 200 and resp.json().get("success"):
                     purged += len(chunk)
                     ok = True
                     break
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
-                    time.sleep(2.0 * attempt)
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < 4:
+                    wait_s = 2.0 * attempt
+                    if resp.status_code == 429:
+                        ra = str(resp.headers.get("Retry-After") or "").strip()
+                        try:
+                            wait_s = max(1.0, min(60.0, float(ra))) if ra else max(5.0, wait_s)
+                        except ValueError:
+                            wait_s = max(5.0, wait_s)
+                    time.sleep(wait_s)
                     continue
                 errors.append(f"HTTP {resp.status_code} on chunk {i // PURGE_BATCH_SIZE + 1}")
                 break
             except Exception as exc:
-                if attempt < 3:
+                if attempt < 4:
                     time.sleep(2.0 * attempt)
                     continue
                 errors.append(f"Purge exception on chunk {i // PURGE_BATCH_SIZE + 1}: {type(exc).__name__}")
@@ -351,6 +361,40 @@ def purge_cloudflare_cache(keys: list[str]) -> tuple[int, list[str]]:
             continue
     print(f"[CDN] Purged {purged}/{len(urls)} overwritten URLs (errors={len(errors)}).")
     return purged, errors
+
+
+def purge_cloudflare_everything() -> tuple[bool, str]:
+    zone_id = os.getenv("CF_ZONE_ID", "").strip()
+    api_token = os.getenv("CF_API_TOKEN", "").strip()
+    if not zone_id or not api_token:
+        print("[WARN] CF_ZONE_ID / CF_API_TOKEN not set; skipping CDN purge_everything.")
+        return False, "missing_cf_credentials"
+
+    api_url = f"https://api.cloudflare.com/client/v4/zones/{zone_id}/purge_cache"
+    headers = {"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"}
+    for attempt in range(1, 5):
+        try:
+            resp = requests.post(api_url, headers=headers, json={"purge_everything": True}, timeout=30)
+            if resp.status_code == 200 and resp.json().get("success"):
+                print("[CDN] Executed purge_everything successfully.")
+                return True, ""
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < 4:
+                wait_s = 2.0 * attempt
+                if resp.status_code == 429:
+                    ra = str(resp.headers.get("Retry-After") or "").strip()
+                    try:
+                        wait_s = max(1.0, min(60.0, float(ra))) if ra else max(5.0, wait_s)
+                    except ValueError:
+                        wait_s = max(5.0, wait_s)
+                time.sleep(wait_s)
+                continue
+            return False, f"HTTP {resp.status_code}: {resp.text[:200]}"
+        except Exception as exc:
+            if attempt < 4:
+                time.sleep(2.0 * attempt)
+                continue
+            return False, f"exception: {type(exc).__name__}: {exc}"
+    return False, "max_retries_exceeded"
 
 
 def _guess_content_type(path: Path) -> str:

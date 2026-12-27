@@ -331,6 +331,7 @@ def validate_and_collect_book(
             errors.append(f"{endnotes_rel} 顶层必须是对象或列表")
             endnotes_list = []
 
+        endnotes_empty_cnt = 0
         for i, note in enumerate(endnotes_list):
             if not isinstance(note, dict):
                 errors.append(f"{endnotes_rel}[{i}] 必须是对象")
@@ -358,9 +359,21 @@ def validate_and_collect_book(
             if n_tz is not None and not isinstance(n_tz, dict):
                 errors.append(f"{endnotes_rel}[{i}].tran_zh 必须是对象")
             elif isinstance(n_tz, dict):
+                note_has_empty = False
                 for tk in ("zh_cn", "zh_tw"):
-                    if not _is_non_empty_str(n_tz.get(tk)):
-                        errors.append(f"{endnotes_rel}[{i}].tran_zh.{tk} 必须为非空字符串")
+                    tv = n_tz.get(tk)
+                    if not isinstance(tv, str):
+                        errors.append(f"{endnotes_rel}[{i}].tran_zh.{tk} 必须是字符串")
+                    elif not tv.strip():
+                        note_has_empty = True
+                if note_has_empty:
+                    endnotes_empty_cnt += 1
+
+        if len(endnotes_list) >= 10 and (endnotes_empty_cnt / len(endnotes_list)) >= 0.10:
+            errors.append(
+                f"{endnotes_rel} 空译文率过高: {endnotes_empty_cnt}/{len(endnotes_list)} "
+                f"({endnotes_empty_cnt / len(endnotes_list):.2%} >= 10.0%)"
+            )
 
         has_endnotes = len(endnotes_list) > 0
         if not has_endnotes:
@@ -379,6 +392,7 @@ def validate_and_collect_book(
     # 4. 逐章/附加页校验段落、句子与尾注引用
     seen_paragraph_ids: set[str] = set()
     seen_sentence_ids: set[str] = set()
+    sent_len_by_id: dict[str, int] = {}
     referenced_endnote_ids: set[str] = set()
     actual_chapter_paragraphs = 0
     actual_chapter_sentences = 0
@@ -401,6 +415,9 @@ def validate_and_collect_book(
         paragraphs = sec_data["paragraphs"]
         sec_para_count = len(paragraphs)
         sec_sent_count = 0
+        sec_checked = 0
+        sec_extreme = 0
+        sec_samples: list[str] = []
 
         for p_i, para in enumerate(paragraphs):
             if not isinstance(para, dict):
@@ -444,10 +461,13 @@ def validate_and_collect_book(
                     sent_text = ""
                 else:
                     sent_text = sent["text"]
+                if _is_non_empty_str(sid):
+                    sent_len_by_id[sid.strip()] = len(sent_text)
 
                 en_s = sent_text.strip()
                 if en_s:
                     tran_checked_sents += 1
+                    sec_checked += 1
                     stz = sent.get("tran_zh")
                     zh_cn_s = str(stz.get("zh_cn") or "").strip() if isinstance(stz, dict) else ""
                     if not zh_cn_s:
@@ -457,10 +477,12 @@ def validate_and_collect_book(
                         zh_len = len(zh_cn_s)
                         if (en_len >= 80 and zh_len <= 12) or (en_len <= 18 and zh_len >= 35):
                             tran_extreme_mismatch_sents += 1
+                            sec_extreme += 1
+                            sample_s = f"{sid_s}: EN({en_len})={en_s[:40]!r} -> ZH({zh_len})={zh_cn_s[:25]!r}"
                             if len(tran_mismatch_samples) < 3:
-                                tran_mismatch_samples.append(
-                                    f"{sid_s}: EN({en_len})={en_s[:40]!r} -> ZH({zh_len})={zh_cn_s[:25]!r}"
-                                )
+                                tran_mismatch_samples.append(sample_s)
+                            if len(sec_samples) < 3:
+                                sec_samples.append(sample_s)
 
                 notes = sent.get("notes")
                 if notes is not None:
@@ -502,6 +524,12 @@ def validate_and_collect_book(
                 errors.append(
                     f"{rel_path} 实际句子数 ({sec_sent_count}) 与 book.json.sentence_count ({sec_meta['sentence_count']}) 不一致"
                 )
+
+        if sec_checked >= 30 and (sec_extreme / sec_checked) >= 0.10:
+            errors.append(
+                f"{rel_path} ({sec_id}) 译文对齐质检不通过: 极端长短失配 {sec_extreme}/{sec_checked} "
+                f"({sec_extreme / sec_checked:.2%} >= 10.0%) | 样例: {sec_samples}"
+            )
 
         if kind == "chapter":
             actual_chapter_paragraphs += sec_para_count
@@ -588,6 +616,10 @@ def validate_and_collect_book(
                     errors.append(f"word_book_sentences[{i}].score 必须在 0~100 之间: {score!r}")
                 if not _is_int(cs) or not _is_int(ce) or cs < 0 or ce < cs:
                     errors.append(f"word_book_sentences[{i}] char_start/char_end 不合法: {cs}..{ce}")
+                elif _is_non_empty_str(sid) and sid.strip() in sent_len_by_id and ce > sent_len_by_id[sid.strip()]:
+                    errors.append(
+                        f"word_book_sentences[{i}] char_end ({ce}) 越出句子 {sid.strip()} 长度 ({sent_len_by_id[sid.strip()]})"
+                    )
                 if _is_non_empty_str(w) and _is_non_empty_str(sid):
                     pair = (w.strip(), sid.strip())
                     if pair in seen_ws_pairs:

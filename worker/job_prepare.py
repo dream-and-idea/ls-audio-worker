@@ -30,7 +30,8 @@ from worker.common import (
     sha256_file,
     write_compact_json,
 )
-from worker.extract_sentences import load_spacy_nlp, load_vocab, run_extract_for_book
+from worker.extract_sentences import load_and_filter_book_sentences, load_spacy_nlp, load_vocab, run_extract_for_book
+from worker.package_book import validate_and_collect_book
 from worker.r2_io import (
     JSON_CONTENT_TYPE,
     create_r2_client,
@@ -39,6 +40,7 @@ from worker.r2_io import (
     r2_get_file,
     r2_list_objects,
     r2_put_file,
+    r2_put_json,
 )
 
 
@@ -170,55 +172,9 @@ def main() -> int:
             _write_gh_output("source_prefix", source_used)
             return 0
 
-        vocab_local = td / "vocab.json"
-        vocab_objs = r2_list_objects(client, priv_bucket, "config/vocab.json")
-        if "config/vocab.json" not in vocab_objs:
-            raise RuntimeError("Missing config/vocab.json in private R2 bucket. Run local sync_vocab.py first.")
-        r2_get_file(client, priv_bucket, "config/vocab.json", vocab_local)
-        vocab_map = load_vocab(db_url=None, vocab_cache_path=vocab_local)
-        nlp = load_spacy_nlp(spacy_model)
-
-        extracted_bids: set[str] = set()
-        for bd in selected_dirs:
-            m = read_book_meta(bd)
-            bid = str(m.get("book_id") or "").strip()
-            if bid in extracted_bids:
-                continue
-            out_json = sent_dir / f"{bid}_word_book_sentences.json"
-            canonical_wbs_key = f"books/{bid}/text/word_book_sentences.json"
-            existing_wbs = r2_list_objects(client, priv_bucket, canonical_wbs_key)
-            if canonical_wbs_key in existing_wbs:
-                # 复用该书已入库的权威例句表，确保新增 v2/v3 音频切片与主库 sentence_id 100% 一致（杜绝 404）
-                r2_get_file(client, priv_bucket, canonical_wbs_key, out_json)
-                r2_put_file(
-                    client,
-                    priv_bucket,
-                    f"staging/{job_id}/word_book_sentences/{out_json.name}",
-                    out_json,
-                    content_type=JSON_CONTENT_TYPE,
-                )
-                extracted_bids.add(bid)
-                print(f"[OK] Reused canonical {canonical_wbs_key} for {bid} (multi-version consistency)")
-                continue
-            res = run_extract_for_book(
-                book_dir=bd,
-                out_json=out_json,
-                vocab_map=vocab_map,
-                nlp=nlp,
-                spacy_model=spacy_model,
-                max_per_word=max_per_word,
-            )
-            r2_put_file(
-                client,
-                priv_bucket,
-                f"staging/{job_id}/word_book_sentences/{out_json.name}",
-                out_json,
-                content_type=JSON_CONTENT_TYPE,
-            )
-            extracted_bids.add(bid)
-            print(f"[OK] Extracted {bid}: {res.total_items} items / {res.matched_words} words")
-
-        matrix_entries: list[dict[str, Any]] = []
+        # 先收集全部选中书目元信息与 overwrite_audio，并在派发 process-audio 前完成结构强校验
+        all_candidates: list[dict[str, Any]] = []
+        valid_candidates: list[dict[str, Any]] = []
         audio_meta_by_key: dict[str, dict[str, Any]] = {}
         for bd in selected_dirs:
             m = read_book_meta(bd)
@@ -229,18 +185,150 @@ def main() -> int:
             est_sec = _estimate_book_duration_sec(bd, mi)
             overwrite_audio = bool((mi or {}).get("overwrite_audio", False)) or (os.getenv("FORCE_OVERWRITE", "").lower() == "true")
             audio_meta_by_key[book_key] = _extract_audio_meta(m, mi)
-            matrix_entries.append({
+            entry = {
                 "book_id": bid,
                 "audio_version": av,
                 "book_key": book_key,
                 "dir_name": bd.name,
                 "estimated_duration_sec": est_sec,
                 "overwrite_audio": overwrite_audio,
-            })
+            }
+            all_candidates.append(entry)
+            try:
+                validate_and_collect_book(book_dir=bd, sentences_json=None)
+            except Exception as val_exc:
+                err_msg = f"preflight_validation_failed: {val_exc}"
+                print(f"[FAIL] Pre-flight validation rejected {book_key}: {val_exc}")
+                r2_put_json(
+                    client,
+                    priv_bucket,
+                    f"staging/{job_id}/results/{book_key}/book_result.json",
+                    {
+                        "book_id": bid,
+                        "audio_version": av,
+                        "book_key": book_key,
+                        "dir_name": bd.name,
+                        "title": str(m.get("title") or bid),
+                        "status": "failed",
+                        "overwrite_audio": overwrite_audio,
+                        "error": err_msg,
+                        "total_sec": 0.0,
+                    },
+                )
+                continue
+            valid_candidates.append({**entry, "bd": bd, "meta": m})
+
+        rebuilding_v1_bids = {
+            it["book_id"]
+            for it in valid_candidates
+            if it["audio_version"] == "v1" and it["overwrite_audio"]
+        }
+
+        by_bid: dict[str, list[dict[str, Any]]] = {}
+        for it in valid_candidates:
+            by_bid.setdefault(it["book_id"], []).append(it)
+
+        matrix_entries: list[dict[str, Any]] = []
+        if by_bid:
+            vocab_local = td / "vocab.json"
+            vocab_objs = r2_list_objects(client, priv_bucket, "config/vocab.json")
+            if "config/vocab.json" not in vocab_objs:
+                raise RuntimeError("Missing config/vocab.json in private R2 bucket. Run local sync_vocab.py first.")
+            r2_get_file(client, priv_bucket, "config/vocab.json", vocab_local)
+            vocab_map = load_vocab(db_url=None, vocab_cache_path=vocab_local)
+            nlp = load_spacy_nlp(spacy_model)
+
+            for bid in sorted(by_bid.keys()):
+                ver_items = sorted(by_bid[bid], key=lambda x: parse_audio_version_num(x["audio_version"]))
+                primary = ver_items[0]
+                primary_bd: Path = primary["bd"]
+                out_json = sent_dir / f"{bid}_word_book_sentences.json"
+                canonical_wbs_key = f"books/{bid}/text/word_book_sentences.json"
+                existing_wbs = r2_list_objects(client, priv_bucket, canonical_wbs_key) if bid not in rebuilding_v1_bids else {}
+
+                if bid not in rebuilding_v1_bids and canonical_wbs_key in existing_wbs:
+                    # 非 v1 重建场景复用已入库权威例句表，确保新增 v2/v3 音频切片与主库 sentence_id 100% 一致
+                    r2_get_file(client, priv_bucket, canonical_wbs_key, out_json)
+                    r2_put_file(
+                        client,
+                        priv_bucket,
+                        f"staging/{job_id}/word_book_sentences/{out_json.name}",
+                        out_json,
+                        content_type=JSON_CONTENT_TYPE,
+                    )
+                    print(f"[OK] Reused canonical {canonical_wbs_key} for {bid} (multi-version consistency)")
+                    for it in ver_items:
+                        matrix_entries.append({k: it[k] for k in ("book_id", "audio_version", "book_key", "dir_name", "estimated_duration_sec", "overwrite_audio")})
+                    continue
+
+                # 同批多版本（如 b10 v1+v2、b16 v1+v2）：先核验章节 ID 集合一致，再取合格句子交集，保证所有版本均能切出同一套例句
+                surviving = [primary]
+                primary_ch_ids = {
+                    str(c.get("chapter_id") or "").strip()
+                    for c in (primary["meta"].get("chapters") or [])
+                    if isinstance(c, dict) and str(c.get("chapter_id") or "").strip()
+                }
+                for sec_it in ver_items[1:]:
+                    sec_ch_ids = {
+                        str(c.get("chapter_id") or "").strip()
+                        for c in (sec_it["meta"].get("chapters") or [])
+                        if isinstance(c, dict) and str(c.get("chapter_id") or "").strip()
+                    }
+                    if sec_ch_ids != primary_ch_ids:
+                        err_msg = (
+                            f"multi_version_chapter_mismatch: {sec_it['book_key']} chapters ({len(sec_ch_ids)}) "
+                            f"!= {primary['book_key']} chapters ({len(primary_ch_ids)})"
+                        )
+                        print(f"[FAIL] {err_msg}")
+                        r2_put_json(
+                            client,
+                            priv_bucket,
+                            f"staging/{job_id}/results/{sec_it['book_key']}/book_result.json",
+                            {
+                                "book_id": bid,
+                                "audio_version": sec_it["audio_version"],
+                                "book_key": sec_it["book_key"],
+                                "dir_name": sec_it["dir_name"],
+                                "title": str(sec_it["meta"].get("title") or bid),
+                                "status": "failed",
+                                "overwrite_audio": sec_it["overwrite_audio"],
+                                "error": err_msg,
+                                "total_sec": 0.0,
+                            },
+                        )
+                        continue
+                    surviving.append(sec_it)
+
+                allowed_sids: set[str] | None = None
+                if len(surviving) >= 2:
+                    sid_sets = [set(load_and_filter_book_sentences(it["bd"])[3].keys()) for it in surviving]
+                    allowed_sids = set.intersection(*sid_sets) if sid_sets else set()
+                    print(f"[INFO] {bid} same-batch multi-version ({[it['audio_version'] for it in surviving]}): intersected {len(allowed_sids)} common qualified sentence(s)")
+
+                res = run_extract_for_book(
+                    book_dir=primary_bd,
+                    out_json=out_json,
+                    vocab_map=vocab_map,
+                    nlp=nlp,
+                    spacy_model=spacy_model,
+                    max_per_word=max_per_word,
+                    allowed_sentence_ids=allowed_sids,
+                )
+                r2_put_file(
+                    client,
+                    priv_bucket,
+                    f"staging/{job_id}/word_book_sentences/{out_json.name}",
+                    out_json,
+                    content_type=JSON_CONTENT_TYPE,
+                )
+                print(f"[OK] Extracted {bid}: {res.total_items} items / {res.matched_words} words")
+                for it in surviving:
+                    matrix_entries.append({k: it[k] for k in ("book_id", "audio_version", "book_key", "dir_name", "estimated_duration_sec", "overwrite_audio")})
 
         matrix_entries.sort(key=lambda x: (-int(x["estimated_duration_sec"]), x["book_id"], x["audio_version"]))
+        all_candidates.sort(key=lambda x: (-int(x["estimated_duration_sec"]), x["book_id"], x["audio_version"]))
 
-        plan_items = list(matrix_entries)
+        plan_items = list(all_candidates)
         plan_audio_meta = dict(audio_meta_by_key)
         if book_filter:
             # 单书重跑时保留原 job_plan.json 中已成功的其他书，防止 aggregate 覆盖清掉先前结果
@@ -255,7 +343,7 @@ def main() -> int:
                     for it in (prev_plan.get("items") or [])
                     if isinstance(it, dict) and it.get("book_key")
                 }
-                for it in matrix_entries:
+                for it in all_candidates:
                     merged_items[str(it["book_key"])] = it
                 plan_items = sorted(
                     merged_items.values(),
@@ -282,6 +370,13 @@ def main() -> int:
             plan_path,
             content_type=JSON_CONTENT_TYPE,
         )
+
+        if not matrix_entries:
+            print("[WARN] No valid book-version jobs survived pre-flight validation.")
+            _write_gh_output("has_items", "false")
+            _write_gh_output("source_prefix", source_used)
+            _write_gh_output("matrix", json.dumps({"include": []}))
+            return 0
 
         print(f"[OK] Prepared {len(matrix_entries)} book-version job(s) in LPT order:")
         for idx, it in enumerate(matrix_entries, start=1):

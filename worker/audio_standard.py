@@ -739,18 +739,18 @@ def render_chapter_from_raw_sources(
         with tempfile.TemporaryDirectory(prefix="bp_ch_", dir=td_base) as td:
             raw_hp_wav = Path(td) / "raw_hp.wav"
             # Step 1: Trim/concat + ONLY highpass=f=80 (ZERO afftdn yet!) + fused Pass 1 loudnorm stats
+            # Use filter-level atrim (decode sequentially from 0) instead of input -ss to eliminate VBR MP3 seek drift.
             if len(valid_segs) == 1:
                 src_p, st_ms, ed_ms = valid_segs[0]
-                dur_s = (ed_ms - st_ms) / 1000.0
+                trim_f = f"atrim=start={st_ms / 1000.0:.6f}:end={ed_ms / 1000.0:.6f},asetpts=PTS-STARTPTS"
                 if fuse_pass1:
                     fc = (
-                        f"[0:a]{hp_filter},asplit=2[dw][dm];"
+                        f"[0:a]{trim_f},{hp_filter},asplit=2[dw][dm];"
                         f"[dm]loudnorm={_loudnorm_base_params()}:print_format=json[dn]"
                     )
                     prep_cmd = [
                         ffm, "-hide_banner", "-y",
                         "-filter_threads", th, "-filter_complex_threads", th, "-threads", th,
-                        "-ss", f"{st_ms / 1000.0:.3f}", "-t", f"{dur_s:.3f}",
                         "-i", str(src_p), "-vn",
                         "-filter_complex", fc,
                         "-map", "[dw]", "-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le", str(raw_hp_wav),
@@ -760,8 +760,7 @@ def render_chapter_from_raw_sources(
                     prep_cmd = [
                         ffm, "-hide_banner", "-loglevel", "error", "-y",
                         "-filter_threads", th, "-filter_complex_threads", th, "-threads", th,
-                        "-ss", f"{st_ms / 1000.0:.3f}", "-t", f"{dur_s:.3f}",
-                        "-i", str(src_p), "-vn", "-af", hp_filter,
+                        "-i", str(src_p), "-vn", "-af", f"{trim_f},{hp_filter}",
                         "-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le", str(raw_hp_wav),
                     ]
             else:
@@ -773,13 +772,12 @@ def render_chapter_from_raw_sources(
                 in_labels = []
                 fc_parts = []
                 for idx_s, (src_p, st_ms, ed_ms) in enumerate(valid_segs):
-                    dur_s = (ed_ms - st_ms) / 1000.0
+                    trim_f = f"atrim=start={st_ms / 1000.0:.6f}:end={ed_ms / 1000.0:.6f},asetpts=PTS-STARTPTS"
                     prep_cmd.extend([
                         "-threads", th,
-                        "-ss", f"{st_ms / 1000.0:.3f}", "-t", f"{dur_s:.3f}",
                         "-i", str(src_p),
                     ])
-                    fc_parts.append(f"[{idx_s}:a]aresample={sample_rate},aformat=channel_layouts=mono[s{idx_s}]")
+                    fc_parts.append(f"[{idx_s}:a]{trim_f},aresample={sample_rate},aformat=channel_layouts=mono[s{idx_s}]")
                     in_labels.append(f"[s{idx_s}]")
                 if fuse_pass1:
                     fc = (

@@ -36,7 +36,9 @@ if str(_ROOT) not in sys.path:
 
 from worker.common import (
     COVER_LANGS,
+    COVER_SIZES,
     parse_audio_version_num,
+    r2_key_book_cover,
     write_compact_json,
 )
 from worker.package_book import run_package_batch, validate_and_collect_book
@@ -47,6 +49,8 @@ from worker.r2_io import (
     create_r2_client,
     get_private_bucket,
     get_static_bucket,
+    purge_cloudflare_cache,
+    purge_cloudflare_everything,
     r2_delete_keys,
     r2_download_prefix,
     r2_get_file,
@@ -64,9 +68,10 @@ _STRIP_BOOK_KEYS = {
 _STRIP_SECTION_KEYS = {
     "duration_ms", "trim_segments", "trim_start_ms", "trim_end_ms",
     "audio_file", "audio_url", "source_audio", "source_audio_url",
+    "has_audio", "alignment_stats", "word_match_ratio", "raw_duration_ms", "low_quality",
 }
 _STRIP_PARA_KEYS = {"start_ms", "end_ms"}
-_STRIP_SENT_KEYS = {"start_ms", "end_ms", "words"}
+_STRIP_SENT_KEYS = {"start_ms", "end_ms", "words", "aligned_by"}
 
 
 def _build_pure_text_dir(
@@ -163,13 +168,13 @@ def _process_book_cover_from_private(
     if not downloaded:
         # 若本次无新封面，且公开静态桶已存在全部 6 张 WebP 封面，则直接跳过重编码，避免误回滚或冗余刷 CDN
         expected_static = {
-            f"book_covers/{book_id}/{lang}_{sz}.webp"
+            r2_key_book_cover(book_id, lang, sz)
             for lang in COVER_LANGS
-            for sz in ("lg", "sm")
+            for sz in COVER_SIZES
         }
-        existing_static = set(r2_list_objects(client, static_bucket, f"book_covers/{book_id}/").keys())
+        existing_static = set(r2_list_objects(client, static_bucket, f"book_cover/{book_id}/").keys())
         if expected_static.issubset(existing_static):
-            return {"status": "uploaded", "new": 0, "overwritten": 0, "warnings": ["reused_existing_static_covers"]}
+            return {"status": "uploaded", "new": 0, "overwritten": 0, "overwritten_keys": [], "warnings": ["reused_existing_static_covers"]}
         downloaded = r2_download_prefix(client, priv_bucket, arch_pref, raw_cov_dir, workers=4)
         src_pref = arch_pref
     if not downloaded:
@@ -195,13 +200,13 @@ def _process_book_cover_from_private(
     try:
         cov_res = prepare_covers_for_book(book_id, by_lang, out_cov_dir)
         items = [(f.r2_key, f.local_path, COVER_CONTENT_TYPE) for f in cov_res.generated]
-        up_new, up_ovw, _, _ = r2_upload_media_map(
+        up_new, up_ovw, _, cov_ovw_keys = r2_upload_media_map(
             client,
             static_bucket,
             items,
             overwrite=True,
             workers=6,
-            purge_cdn=True,
+            purge_cdn=False,
         )
         # Archive raw cover sources permanently under books/{book_id}/covers_raw/（先清旧扩展名残留）
         if src_pref == staging_pref:
@@ -213,19 +218,34 @@ def _process_book_cover_from_private(
             "status": "uploaded",
             "new": up_new,
             "overwritten": up_ovw,
+            "overwritten_keys": cov_ovw_keys,
             "warnings": cov_res.warnings,
         }
     except Exception as exc:
         return {"status": "failed", "message": f"{type(exc).__name__}: {exc}"}
 
 
-def _notify_backend_webhook(manifest_key: str, job_id: str) -> dict[str, Any]:
+def _notify_backend_webhook(
+    manifest_key: str,
+    job_id: str,
+    *,
+    overwrite_audio: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
     webhook_url = os.getenv("BACKEND_WEBHOOK_URL", "").strip()
     token = os.getenv("BOOK_IMPORT_TOKEN", "").strip()
     if not webhook_url or not token:
         return {"status": "skipped", "reason": "BACKEND_WEBHOOK_URL or BOOK_IMPORT_TOKEN not set"}
 
-    raw_body = json.dumps({"manifest_key": manifest_key, "job_id": job_id}, separators=(",", ":")).encode("utf-8")
+    raw_body = json.dumps(
+        {
+            "manifest_key": manifest_key,
+            "job_id": job_id,
+            "overwrite_audio": bool(overwrite_audio),
+            "force": bool(force),
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
     ts = str(int(time.time()))
     sig = hmac.new(token.encode("utf-8"), f"{ts}.".encode("utf-8") + raw_body, hashlib.sha256).hexdigest()
     headers = {
@@ -411,12 +431,29 @@ def main() -> int:
                 ok_by_book_id.setdefault(bid, []).append((parse_audio_version_num(av), r_data, b_json_dir, b_tl_dir))
             book_rows.append(r_data)
 
+        # Guard multi-version v1 rebuild: if planned v1 with overwrite_audio=True failed, do not publish its v2 in the same run
+        planned_v1_rebuild_bids = {
+            str(it.get("book_id") or "").strip()
+            for it in plan_items
+            if str(it.get("audio_version") or "").strip().lower() == "v1" and bool(it.get("overwrite_audio"))
+        }
+        for bid in sorted(planned_v1_rebuild_bids):
+            vers = ok_by_book_id.get(bid) or []
+            if vers and not any(str(r_d.get("audio_version") or "").lower() == "v1" for _, r_d, _, _ in vers):
+                print(f"[FAIL] {bid}: v1 rebuild failed; skipping secondary versions in the same batch.")
+                ok_by_book_id.pop(bid, None)
+                for r in book_rows:
+                    if r.get("book_id") == bid and r.get("status") == "ok":
+                        r["status"] = "failed"
+                        r["error"] = "v1_rebuild_failed_skipping_secondary_versions"
+
         # Archive canonical text + audio_versions/{ver}/ permanently under books/{book_id}/
         import_manifest_books: list[dict[str, Any]] = []
         package_inputs: list[tuple[Path, Path | None, dict[str, dict[str, Any]]]] = []
         package_errors: list[str] = []
         pure_text_root = td / "pure_text"
         validated_book_ids: list[str] = []
+        all_overwritten_keys: list[str] = []
 
         for bid in sorted(ok_by_book_id.keys()):
             versions_sorted = sorted(ok_by_book_id[bid], key=lambda x: x[0])
@@ -490,11 +527,19 @@ def main() -> int:
                 r2_put_json(client, priv_bucket, f"{av_prefix}/manifest.json", av_manifest)
                 r2_put_json(client, priv_bucket, f"{av_prefix}/license_evidence.json", license_evidence)
                 r2_put_json(client, priv_bucket, f"{av_prefix}/report.json", r_data)
+                if bool(r_data.get("overwrite_audio")):
+                    for stale_sub in ("chapters/", "gpu_cache/"):
+                        stale_pref = f"{av_prefix}/{stale_sub}"
+                        stale_objs = list(r2_list_objects(client, priv_bucket, stale_pref).keys())
+                        if stale_objs:
+                            r2_delete_keys(client, priv_bucket, stale_objs)
+                            print(f"[REWORK] Cleared {len(stale_objs)} stale object(s) under {stale_pref}")
                 if b_tl_dir.is_dir():
                     r2_upload_directory(client, priv_bucket, b_tl_dir, f"{av_prefix}/chapters", workers=16)
                 cache_dir = b_json_dir / "cache"
                 if cache_dir.is_dir():
                     r2_upload_directory(client, priv_bucket, cache_dir, f"{av_prefix}/gpu_cache", workers=8)
+                all_overwritten_keys.extend(str(k) for k in (r_data.get("overwritten_keys") or []) if str(k).strip())
                 av_entries_for_manifest.append({
                     "version": av,
                     "manifest_key": f"{av_prefix}/manifest.json",
@@ -515,11 +560,26 @@ def main() -> int:
         cover_status_by_bid: dict[str, dict[str, Any]] = {}
         for bid in validated_book_ids:
             c_res = _process_book_cover_from_private(client, priv_bucket, static_bucket, job_id, bid, td)
+            all_overwritten_keys.extend(str(k) for k in (c_res.pop("overwritten_keys", None) or []) if str(k).strip())
             cover_status_by_bid[bid] = c_res
             if c_res["status"] == "uploaded":
                 covers_uploaded += 1
             else:
                 covers_missing_or_failed += 1
+
+        # 3.5) Centralized CDN cache purge across all overwritten audio + cover objects
+        unique_ovw_keys = sorted(set(all_overwritten_keys))
+        if len(unique_ovw_keys) > 500:
+            ok_all, err_all = purge_cloudflare_everything()
+            if not ok_all:
+                print(f"[WARN] purge_everything failed ({err_all}); falling back to batched URL purge ({len(unique_ovw_keys)} keys)")
+                _, purge_errs = purge_cloudflare_cache(unique_ovw_keys)
+                if purge_errs:
+                    print(f"[WARN] CDN cache purge errors ({len(purge_errs)}): {purge_errs[:5]}")
+        elif unique_ovw_keys:
+            _, purge_errs = purge_cloudflare_cache(unique_ovw_keys)
+            if purge_errs:
+                print(f"[WARN] CDN cache purge errors ({len(purge_errs)}): {purge_errs[:5]}")
         for r in book_rows:
             if r["book_id"] in cover_status_by_bid:
                 r["cover"] = cover_status_by_bid[r["book_id"]]
@@ -556,7 +616,13 @@ def main() -> int:
                 "books": import_manifest_books,
             })
             print(f"[OK] Wrote canonical import manifest: {import_manifest_key}")
-            webhook_res = _notify_backend_webhook(import_manifest_key, job_id)
+            any_ovw = any(bool(r.get("overwrite_audio")) for r in book_rows if r.get("status") == "ok")
+            webhook_res = _notify_backend_webhook(
+                import_manifest_key,
+                job_id,
+                overwrite_audio=any_ovw,
+                force=bool(plan.get("book_filter")),
+            )
             print(f"[WEBHOOK] {webhook_res}")
 
         # 6) Archive final comprehensive report under jobs/{job_id}/summary.json
