@@ -843,7 +843,9 @@ class _BatchRangeDownloader:
             remaining = fs.total_chunks - len(fs.done_chunks)
             if remaining <= 0 or remaining > 8:
                 continue
-            for ci, start_t in list(fs.in_flight.items()):
+            with fs.write_lock:
+                in_flight_snap = list(fs.in_flight.items())
+            for ci, start_t in in_flight_snap:
                 if ci in fs.done_chunks or ci in fs.hedged:
                     continue
                 if now - start_t >= RAW_DL_HEDGE_DELAY_SEC:
@@ -877,7 +879,8 @@ class _BatchRangeDownloader:
                             if cand["kind"] == "chunk" and cand["ci"] in fs_c.done_chunks:
                                 continue
                             if cand["kind"] == "chunk":
-                                fs_c.in_flight[cand["ci"]] = time.monotonic()
+                                with fs_c.write_lock:
+                                    fs_c.in_flight[cand["ci"]] = time.monotonic()
                             task = cand
                             break
                         hedge = self._pick_hedge_task_locked()
@@ -1512,6 +1515,7 @@ def _slice_one_from_master_wav(
                     if sr != BOOK_SAMPLE_RATE
                     else f"{vol_prefix}{safe_lim_af}"
                 )
+                safe_tmp_norm = tmp_norm.with_suffix(".safe.tmp.m4a")
                 safe_cmd = [
                     ffmpeg_bin,
                     "-hide_banner",
@@ -1527,20 +1531,28 @@ def _slice_one_from_master_wav(
                     "-ar", AUDIO_SAMPLE_RATE,
                     "-b:a", AUDIO_BITRATE,
                     "-movflags", "+faststart",
-                    str(tmp_norm),
+                    str(safe_tmp_norm),
                 ]
-                ps = subprocess.run(safe_cmd, capture_output=True, timeout=60, shell=False)
-                if ps.returncode != 0 or not tmp_norm.is_file() or tmp_norm.stat().st_size == 0:
-                    break
-                recheck = probe_audio_metrics(
-                    tmp_norm,
-                    ffmpeg_bin=ffmpeg_bin,
-                    ffprobe_bin=ffprobe_bin,
-                    threads=1,
-                    timeout=60.0,
-                    known_duration_sec=actual_dur_s,
-                    skip_ffprobe=True,
-                )
+                try:
+                    ps = subprocess.run(safe_cmd, capture_output=True, timeout=60, shell=False)
+                    if ps.returncode != 0 or not safe_tmp_norm.is_file() or safe_tmp_norm.stat().st_size == 0:
+                        break
+                    safe_m = probe_audio_metrics(
+                        safe_tmp_norm,
+                        ffmpeg_bin=ffmpeg_bin,
+                        ffprobe_bin=ffprobe_bin,
+                        threads=1,
+                        timeout=60.0,
+                        known_duration_sec=actual_dur_s,
+                        skip_ffprobe=True,
+                    )
+                    if safe_m.codec == "aac" and safe_m.duration_sec is not None and safe_m.duration_sec > 0:
+                        os.replace(safe_tmp_norm, tmp_norm)
+                        recheck = safe_m
+                    else:
+                        break
+                finally:
+                    safe_tmp_norm.unlink(missing_ok=True)
                 if recheck.true_peak is not None and recheck.true_peak <= -1.0:
                     break
 

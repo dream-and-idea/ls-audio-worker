@@ -39,7 +39,7 @@ from worker.common import (
     parse_audio_version_num,
     write_compact_json,
 )
-from worker.package_book import run_package_batch
+from worker.package_book import run_package_batch, validate_and_collect_book
 from worker.prepare_covers import IMAGE_EXTS, prepare_covers_for_book
 from worker.r2_io import (
     COVER_CONTENT_TYPE,
@@ -57,8 +57,14 @@ from worker.r2_io import (
     r2_upload_media_map,
 )
 
-_STRIP_BOOK_KEYS = {"audio_url", "total_duration_ms", "audio_version", "audio_mode", "audio_urls", "overwrite_audio"}
-_STRIP_SECTION_KEYS = {"duration_ms", "trim_segments", "trim_start_ms", "trim_end_ms", "audio_file", "audio_url"}
+_STRIP_BOOK_KEYS = {
+    "audio_url", "total_duration_ms", "audio_version", "audio_mode",
+    "audio_urls", "overwrite_audio", "source_audio_urls", "audio_rendered",
+}
+_STRIP_SECTION_KEYS = {
+    "duration_ms", "trim_segments", "trim_start_ms", "trim_end_ms",
+    "audio_file", "audio_url", "source_audio", "source_audio_url",
+}
 _STRIP_PARA_KEYS = {"start_ms", "end_ms"}
 _STRIP_SENT_KEYS = {"start_ms", "end_ms", "words"}
 
@@ -155,6 +161,15 @@ def _process_book_cover_from_private(
     downloaded = r2_download_prefix(client, priv_bucket, staging_pref, raw_cov_dir, workers=4)
     src_pref = staging_pref
     if not downloaded:
+        # 若本次无新封面，且公开静态桶已存在全部 6 张 WebP 封面，则直接跳过重编码，避免误回滚或冗余刷 CDN
+        expected_static = {
+            f"book_covers/{book_id}/{lang}_{sz}.webp"
+            for lang in COVER_LANGS
+            for sz in ("lg", "sm")
+        }
+        existing_static = set(r2_list_objects(client, static_bucket, f"book_covers/{book_id}/").keys())
+        if expected_static.issubset(existing_static):
+            return {"status": "uploaded", "new": 0, "overwritten": 0, "warnings": ["reused_existing_static_covers"]}
         downloaded = r2_download_prefix(client, priv_bucket, arch_pref, raw_cov_dir, workers=4)
         src_pref = arch_pref
     if not downloaded:
@@ -188,8 +203,11 @@ def _process_book_cover_from_private(
             workers=6,
             purge_cdn=True,
         )
-        # Archive raw cover sources permanently under books/{book_id}/covers_raw/
+        # Archive raw cover sources permanently under books/{book_id}/covers_raw/（先清旧扩展名残留）
         if src_pref == staging_pref:
+            stale_keys = list(r2_list_objects(client, priv_bucket, arch_pref).keys())
+            if stale_keys:
+                r2_delete_keys(client, priv_bucket, stale_keys)
             r2_upload_directory(client, priv_bucket, raw_cov_dir, arch_pref.rstrip("/"), workers=4)
         return {
             "status": "uploaded",
@@ -396,7 +414,9 @@ def main() -> int:
         # Archive canonical text + audio_versions/{ver}/ permanently under books/{book_id}/
         import_manifest_books: list[dict[str, Any]] = []
         package_inputs: list[tuple[Path, Path | None, dict[str, dict[str, Any]]]] = []
+        package_errors: list[str] = []
         pure_text_root = td / "pure_text"
+        validated_book_ids: list[str] = []
 
         for bid in sorted(ok_by_book_id.keys()):
             versions_sorted = sorted(ok_by_book_id[bid], key=lambda x: x[0])
@@ -404,12 +424,33 @@ def main() -> int:
             sp = sent_dir / f"{bid}_word_book_sentences.json"
             wbs_p = sp if sp.is_file() else None
 
-            # 1) Unique pure text under books/{bid}/text/ (ONLY write if absent so existing canonical text is untouched)
+            # 1) Build pure text & run strict validation BEFORE archiving to private R2 (拦截错位译文/脏数据)
             text_prefix = f"books/{bid}/text/"
-            existing_text = r2_list_objects(client, priv_bucket, f"{text_prefix}book.json")
             b_pure_dir = pure_text_root / bid
             _build_pure_text_dir(primary_json_dir, b_pure_dir, wbs_path=wbs_p, book_id=bid, job_id=job_id)
-            if f"{text_prefix}book.json" not in existing_text:
+            try:
+                validate_and_collect_book(book_dir=b_pure_dir, sentences_json=wbs_p)
+            except Exception as val_exc:
+                err_summary = str(val_exc)
+                package_errors.append(f"{bid}: {err_summary}")
+                print(f"[FAIL] Pre-archive validation rejected {bid}: {err_summary}")
+                for r in book_rows:
+                    if r.get("book_id") == bid and r.get("status") == "ok":
+                        r["status"] = "failed"
+                        r["error"] = f"package_validation_failed: {err_summary}"
+                continue
+
+            should_overwrite_text = any(
+                bool(r_data.get("overwrite_audio")) and str(r_data.get("audio_version")) == "v1"
+                for _, r_data, _, _ in versions_sorted
+            )
+            existing_text = r2_list_objects(client, priv_bucket, f"{text_prefix}book.json")
+            if f"{text_prefix}book.json" not in existing_text or should_overwrite_text:
+                if should_overwrite_text:
+                    old_text_keys = list(r2_list_objects(client, priv_bucket, text_prefix).keys())
+                    if old_text_keys:
+                        r2_delete_keys(client, priv_bucket, old_text_keys)
+                        print(f"[REWORK] Cleared {len(old_text_keys)} stale object(s) under {text_prefix} before v1 overwrite")
                 r2_upload_directory(client, priv_bucket, b_pure_dir, text_prefix.rstrip("/"), workers=16)
 
             # 2) Per-version isolated archive under books/{bid}/audio_versions/{ver}/
@@ -466,12 +507,13 @@ def main() -> int:
                 "audio_versions": av_entries_for_manifest,
             })
             package_inputs.append((b_pure_dir, wbs_p, audio_manifests_for_zip))
+            validated_book_ids.append(bid)
 
-        # 3) Covers ONLY for succeeded books -> ZERO orphan covers!
+        # 3) Covers ONLY for validated succeeded books -> ZERO orphan covers!
         covers_uploaded = 0
         covers_missing_or_failed = 0
         cover_status_by_bid: dict[str, dict[str, Any]] = {}
-        for bid in sorted(ok_by_book_id.keys()):
+        for bid in validated_book_ids:
             c_res = _process_book_cover_from_private(client, priv_bucket, static_bucket, job_id, bid, td)
             cover_status_by_bid[bid] = c_res
             if c_res["status"] == "uploaded":
@@ -486,7 +528,7 @@ def main() -> int:
 
         # 4) Fallback local ZIP matching new pure-text + audio_versions/{ver}/manifest.json layout
         import_zip_key = ""
-        package_warnings: list[str] = []
+        package_warnings: list[str] = list(package_errors)
         if package_inputs:
             zip_out = td / f"{job_id}_books.zip"
             pkg_res = run_package_batch(
@@ -496,7 +538,8 @@ def main() -> int:
                     bdir.name: amap for bdir, _, amap in package_inputs
                 },
             )
-            package_warnings = list(getattr(pkg_res, "warnings", []) or [])
+            for fb_name, fb_err in (getattr(pkg_res, "failed_books", None) or []):
+                package_warnings.append(f"{fb_name}: {fb_err}")
             import_zip_key = f"jobs/{job_id}/{job_id}_books.zip"
             r2_put_file(client, priv_bucket, import_zip_key, zip_out, content_type="application/zip")
             print(f"[OK] Packaged & archived fallback ZIP: {import_zip_key}")

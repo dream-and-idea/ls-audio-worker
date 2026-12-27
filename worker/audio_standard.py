@@ -995,33 +995,45 @@ def render_chapter_from_raw_sources(
                     if tmp_master_final is not None and best_master_final is not None and best_master_final.is_file():
                         os.replace(best_master_final, tmp_master_final)
 
-                # 若仍存在真峰值超标，最后强制 -3.8 dB 安全限幅压回零削波
+                # 若仍存在真峰值超标，最后强制 -3.8 dB 安全限幅压回零削波（写入独立临时文件，成功且复检合格再替换）
                 if m.true_peak is None or m.true_peak > MAX_TRUE_PEAK_DBTP:
                     safe_lim = 10.0 ** (-3.8 / 20.0)
                     safe_af = f"aresample={sample_rate},alimiter=limit={safe_lim:.4f}:attack=5:release=50:level=false:latency=true"
-                    if tmp_master_final is not None:
-                        safe_cmd = [
-                            ffm, "-hide_banner", "-loglevel", "error", "-y",
-                            "-filter_threads", th, "-filter_complex_threads", th, "-threads", th,
-                            "-i", str(active_wav), "-vn",
-                            "-filter_complex", f"[0:a]{safe_af},asplit=2[am][aw]",
-                            "-map", "[am]", "-c:a", "aac", "-profile:a", BOOK_AAC_PROFILE,
-                            "-ac", "1", "-ar", str(sample_rate), "-b:a", bitrate,
-                            "-movflags", "+faststart", str(tmp_out),
-                            "-map", "[aw]", "-c:a", "pcm_s16le", "-ac", "1", "-ar", str(sample_rate),
-                            str(tmp_master_final),
-                        ]
-                    else:
-                        safe_cmd = [
-                            ffm, "-hide_banner", "-loglevel", "error", "-y", "-threads", th,
-                            "-i", str(active_wav), "-vn", "-af", safe_af,
-                            "-c:a", "aac", "-profile:a", BOOK_AAC_PROFILE,
-                            "-ac", "1", "-ar", str(sample_rate), "-b:a", bitrate,
-                            "-movflags", "+faststart", str(tmp_out),
-                        ]
-                    ps = subprocess.run(safe_cmd, capture_output=True, timeout=timeout, shell=False)
-                    if ps.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
-                        m = probe_audio_metrics(tmp_out, ffmpeg_bin=ffm, ffprobe_bin=ffp, threads=threads, timeout=180.0)
+                    safe_tmp_out = tmp_out.with_suffix(".safe.tmp.m4a")
+                    safe_tmp_master = tmp_master_final.with_suffix(".safe.master.wav") if tmp_master_final is not None else None
+                    try:
+                        if safe_tmp_master is not None:
+                            safe_cmd = [
+                                ffm, "-hide_banner", "-loglevel", "error", "-y",
+                                "-filter_threads", th, "-filter_complex_threads", th, "-threads", th,
+                                "-i", str(active_wav), "-vn",
+                                "-filter_complex", f"[0:a]{safe_af},asplit=2[am][aw]",
+                                "-map", "[am]", "-c:a", "aac", "-profile:a", BOOK_AAC_PROFILE,
+                                "-ac", "1", "-ar", str(sample_rate), "-b:a", bitrate,
+                                "-movflags", "+faststart", str(safe_tmp_out),
+                                "-map", "[aw]", "-c:a", "pcm_s16le", "-ac", "1", "-ar", str(sample_rate),
+                                str(safe_tmp_master),
+                            ]
+                        else:
+                            safe_cmd = [
+                                ffm, "-hide_banner", "-loglevel", "error", "-y", "-threads", th,
+                                "-i", str(active_wav), "-vn", "-af", safe_af,
+                                "-c:a", "aac", "-profile:a", BOOK_AAC_PROFILE,
+                                "-ac", "1", "-ar", str(sample_rate), "-b:a", bitrate,
+                                "-movflags", "+faststart", str(safe_tmp_out),
+                            ]
+                        ps = subprocess.run(safe_cmd, capture_output=True, timeout=timeout, shell=False)
+                        if ps.returncode == 0 and safe_tmp_out.is_file() and safe_tmp_out.stat().st_size > 0:
+                            safe_m = probe_audio_metrics(safe_tmp_out, ffmpeg_bin=ffm, ffprobe_bin=ffp, threads=threads, timeout=180.0)
+                            if safe_m.codec == "aac" and safe_m.duration_sec is not None and safe_m.duration_sec > 0:
+                                os.replace(safe_tmp_out, tmp_out)
+                                if safe_tmp_master is not None and tmp_master_final is not None and safe_tmp_master.is_file():
+                                    os.replace(safe_tmp_master, tmp_master_final)
+                                m = safe_m
+                    finally:
+                        safe_tmp_out.unlink(missing_ok=True)
+                        if safe_tmp_master is not None:
+                            safe_tmp_master.unlink(missing_ok=True)
 
                 # 零误杀保底：只要编码/采样率/声道合格且文件有效（duration > 0），
                 # 优先取零削波最优候选；即使极端爆破音经压峰仍略超 -1.0 dBTP 也放宽放行并打印 WARN，绝不拦废整本书。

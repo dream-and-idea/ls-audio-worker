@@ -166,15 +166,16 @@ def validate_and_collect_book(
         elif len(raw_author.strip()) > 255:
             errors.append(f"book.json.author 长度超过 255: {len(raw_author.strip())}")
 
-    raw_author_tran = book_meta.get("author_tran_zh")
-    if raw_author_tran is not None:
-        if not isinstance(raw_author_tran, dict):
-            errors.append("book.json.author_tran_zh 必须是对象")
-        else:
-            for tk in ("zh_cn", "zh_tw"):
-                tv = raw_author_tran.get(tk)
-                if tv is not None and (not isinstance(tv, str) or len(tv.strip()) > 255):
-                    errors.append(f"book.json.author_tran_zh.{tk} 必须是长度 ≤ 255 的字符串")
+    for tran_short_field in ("title_tran_zh", "author_tran_zh"):
+        raw_short_tran = book_meta.get(tran_short_field)
+        if raw_short_tran is not None:
+            if not isinstance(raw_short_tran, dict):
+                errors.append(f"book.json.{tran_short_field} 必须是对象")
+            else:
+                for tk in ("zh_cn", "zh_tw"):
+                    tv = raw_short_tran.get(tk)
+                    if tv is not None and (not isinstance(tv, str) or len(tv.strip()) > 255):
+                        errors.append(f"book.json.{tran_short_field}.{tk} 必须是长度 ≤ 255 的字符串")
 
     for text_field, tran_field in (
         ("description", "description_tran_zh"),
@@ -353,6 +354,13 @@ def validate_and_collect_book(
 
             if not _is_non_empty_str(note.get("text")):
                 errors.append(f"{endnotes_rel}[{i}].text 必须为非空字符串")
+            n_tz = note.get("tran_zh")
+            if n_tz is not None and not isinstance(n_tz, dict):
+                errors.append(f"{endnotes_rel}[{i}].tran_zh 必须是对象")
+            elif isinstance(n_tz, dict):
+                for tk in ("zh_cn", "zh_tw"):
+                    if not _is_non_empty_str(n_tz.get(tk)):
+                        errors.append(f"{endnotes_rel}[{i}].tran_zh.{tk} 必须为非空字符串")
 
         has_endnotes = len(endnotes_list) > 0
         if not has_endnotes:
@@ -374,6 +382,11 @@ def validate_and_collect_book(
     referenced_endnote_ids: set[str] = set()
     actual_chapter_paragraphs = 0
     actual_chapter_sentences = 0
+    # 译文对齐质检统计（拦截跨句/跨章串行偏移与大面积空译文）
+    tran_checked_sents = 0
+    tran_empty_sents = 0
+    tran_extreme_mismatch_sents = 0
+    tran_mismatch_samples: list[str] = []
 
     book_entries: dict[str, bytes] = {}
 
@@ -431,6 +444,23 @@ def validate_and_collect_book(
                     sent_text = ""
                 else:
                     sent_text = sent["text"]
+
+                en_s = sent_text.strip()
+                if en_s:
+                    tran_checked_sents += 1
+                    stz = sent.get("tran_zh")
+                    zh_cn_s = str(stz.get("zh_cn") or "").strip() if isinstance(stz, dict) else ""
+                    if not zh_cn_s:
+                        tran_empty_sents += 1
+                    else:
+                        en_len = len(en_s)
+                        zh_len = len(zh_cn_s)
+                        if (en_len >= 80 and zh_len <= 12) or (en_len <= 18 and zh_len >= 35):
+                            tran_extreme_mismatch_sents += 1
+                            if len(tran_mismatch_samples) < 3:
+                                tran_mismatch_samples.append(
+                                    f"{sid_s}: EN({en_len})={en_s[:40]!r} -> ZH({zh_len})={zh_cn_s[:25]!r}"
+                                )
 
                 notes = sent.get("notes")
                 if notes is not None:
@@ -490,6 +520,19 @@ def validate_and_collect_book(
         errors.append(
             f"book.json.total_sentences ({book_meta['total_sentences']}) != 实际正文句子数 ({actual_chapter_sentences})"
         )
+
+    if tran_checked_sents >= 50:
+        mismatch_rate = tran_extreme_mismatch_sents / tran_checked_sents
+        if mismatch_rate >= 0.03:
+            errors.append(
+                f"译文对齐质检不通过（疑似跨句/跨章串行偏移）: 极端长短失配 {tran_extreme_mismatch_sents}/{tran_checked_sents} "
+                f"({mismatch_rate:.2%} >= 3.0%) | 样例: {tran_mismatch_samples}"
+            )
+        empty_rate = tran_empty_sents / tran_checked_sents
+        if empty_rate >= 0.05:
+            errors.append(
+                f"译文空值率过高: {tran_empty_sents}/{tran_checked_sents} ({empty_rate:.2%} >= 5.0%)"
+            )
 
     orphan_endnotes = sorted(endnote_ids - referenced_endnote_ids)
     if orphan_endnotes:

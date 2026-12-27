@@ -304,7 +304,9 @@ def r2_upload_media_map(
                 uploaded_new += 1
 
     if purge_cdn and overwritten_keys:
-        purge_cloudflare_cache(overwritten_keys)
+        _, purge_errs = purge_cloudflare_cache(overwritten_keys)
+        if purge_errs:
+            print(f"[WARN] CDN cache purge errors ({len(purge_errs)}): {purge_errs[:5]}")
 
     return uploaded_new, len(overwritten_keys), skipped, overwritten_keys
 

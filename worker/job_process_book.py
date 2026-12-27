@@ -57,9 +57,15 @@ def _write_result(client, priv_bucket: str, job_id: str, book_key: str, payload:
 
 def _find_target_book_dir(extract_dir: Path, book_id: str, audio_version: str, dir_name: str) -> Path:
     dirs = discover_book_dirs(extract_dir)
+    # 优先严格匹配 (book_id, audio_version)，且若 dir_name 也一致则最优先，杜绝多版本同名目录错配
     if dir_name:
         for bd in dirs:
-            if bd.name == dir_name:
+            if bd.name != dir_name:
+                continue
+            m = read_book_meta(bd)
+            bid = str(m.get("book_id") or "").strip()
+            av = normalize_book_audio_version(m.get("audio_version"))
+            if bid == book_id and av == audio_version:
                 return bd
     for bd in dirs:
         m = read_book_meta(bd)

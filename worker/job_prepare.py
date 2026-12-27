@@ -185,6 +185,21 @@ def main() -> int:
             if bid in extracted_bids:
                 continue
             out_json = sent_dir / f"{bid}_word_book_sentences.json"
+            canonical_wbs_key = f"books/{bid}/text/word_book_sentences.json"
+            existing_wbs = r2_list_objects(client, priv_bucket, canonical_wbs_key)
+            if canonical_wbs_key in existing_wbs:
+                # 复用该书已入库的权威例句表，确保新增 v2/v3 音频切片与主库 sentence_id 100% 一致（杜绝 404）
+                r2_get_file(client, priv_bucket, canonical_wbs_key, out_json)
+                r2_put_file(
+                    client,
+                    priv_bucket,
+                    f"staging/{job_id}/word_book_sentences/{out_json.name}",
+                    out_json,
+                    content_type=JSON_CONTENT_TYPE,
+                )
+                extracted_bids.add(bid)
+                print(f"[OK] Reused canonical {canonical_wbs_key} for {bid} (multi-version consistency)")
+                continue
             res = run_extract_for_book(
                 book_dir=bd,
                 out_json=out_json,
@@ -210,7 +225,7 @@ def main() -> int:
             bid = str(m.get("book_id") or "").strip()
             av = normalize_book_audio_version(m.get("audio_version"))
             book_key = f"{bid}__{av}"
-            mi = m_lookup.get((bid, av)) or m_lookup.get((bid, "v1"))
+            mi = m_lookup.get((bid, av))
             est_sec = _estimate_book_duration_sec(bd, mi)
             overwrite_audio = bool((mi or {}).get("overwrite_audio", False)) or (os.getenv("FORCE_OVERWRITE", "").lower() == "true")
             audio_meta_by_key[book_key] = _extract_audio_meta(m, mi)
@@ -225,11 +240,36 @@ def main() -> int:
 
         matrix_entries.sort(key=lambda x: (-int(x["estimated_duration_sec"]), x["book_id"], x["audio_version"]))
 
+        plan_items = list(matrix_entries)
+        plan_audio_meta = dict(audio_meta_by_key)
+        if book_filter:
+            # 单书重跑时保留原 job_plan.json 中已成功的其他书，防止 aggregate 覆盖清掉先前结果
+            plan_key = f"staging/{job_id}/job_plan.json"
+            existing_plan_objs = r2_list_objects(client, priv_bucket, plan_key)
+            if plan_key in existing_plan_objs:
+                prev_plan_path = td / "prev_job_plan.json"
+                r2_get_file(client, priv_bucket, plan_key, prev_plan_path)
+                prev_plan = json.loads(prev_plan_path.read_text(encoding="utf-8"))
+                merged_items: dict[str, dict[str, Any]] = {
+                    str(it.get("book_key")): it
+                    for it in (prev_plan.get("items") or [])
+                    if isinstance(it, dict) and it.get("book_key")
+                }
+                for it in matrix_entries:
+                    merged_items[str(it["book_key"])] = it
+                plan_items = sorted(
+                    merged_items.values(),
+                    key=lambda x: (-int(x.get("estimated_duration_sec") or 0), str(x.get("book_id") or ""), str(x.get("audio_version") or "")),
+                )
+                merged_meta = dict(prev_plan.get("audio_meta_by_key") or {})
+                merged_meta.update(audio_meta_by_key)
+                plan_audio_meta = merged_meta
+
         plan = {
             "job_id": job_id,
             "source_prefix": source_used,
-            "items": matrix_entries,
-            "audio_meta_by_key": audio_meta_by_key,
+            "items": plan_items,
+            "audio_meta_by_key": plan_audio_meta,
             "kaggle_run_report": manifest.get("run_report") or {},
             "book_filter": sorted(book_filter),
         }
