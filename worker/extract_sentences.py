@@ -87,6 +87,77 @@ SPEECH_TAG_TARGET_LEMMAS = frozenset({
 })
 QUOTE_CHAR_RE = re.compile(r'["“”]')
 
+# 面向现代英语学习者：对古英语与 19 世纪重方言词做分级软降权（不硬过滤，不丢词，目标词本身为古词时豁免）
+ARCHAIC_STRONG_WORDS = frozenset({
+    # 代词
+    "thou", "thee", "thy", "thine", "thyself", "ye",
+    # 明确古体动词/副词/虚词
+    "hath", "doth", "hast", "dost", "shalt", "didst", "hadst",
+    "wouldst", "shouldst", "couldst", "mightst", "canst", "mayst",
+    "wast", "wert", "saith", "quoth", "methinks", "methought",
+    "prithee", "forsooth", "knowest", "sayest", "goest", "comest",
+    "seest", "hearest", "thinkest", "speakest", "makest", "takest",
+    "givest", "livest", "lovest", "darest", "fearest", "lookest",
+    "findest", "keepest", "tellest", "callest", "walkest", "bringest",
+    "seekest", "weepest", "sleepest", "sittest", "standest",
+    "hither", "thither", "whither", "wherefore", "betwixt", "ere",
+    "nay", "fain", "hark", "verily", "behold", "beseech", "anon",
+    "perchance", "peradventure", "mayhap", "aught", "naught", "nought",
+    "yonder", "wot", "trow",
+    # 19 世纪重方言（约克郡/航海口语）
+    "mun", "nowt", "summat", "shoo", "maun",
+})
+ARCHAIC_STRONG_RE = re.compile(
+    r"(?:\b(?:thou\s+(?:art|wilt)|(?:art|wilt)\s+thou)\b"
+    r"|(?<!\w)['’](?:tis|twas|twere|twill|twould|twixt)\b"
+    r"|\b(?:o|ne|e|whate|where|whene|howe|ta)['’](?:er|en)\b"
+    r"|\b(?:wi|fro|th|o|t)['’](?=\s|$)"
+    r"|\bd['’]ye\b)",
+    re.IGNORECASE,
+)
+ARCHAIC_MILD_WORDS = frozenset({
+    "alas", "aye", "thence", "whence", "thenceforth", "heretofore",
+    "thereunto", "whereunto", "oft", "oftentimes", "nigh", "twain",
+    "thrice", "morrow", "yesternight", "belike",
+})
+ARCHAIC_MILD_RE = re.compile(
+    r"(?:(?<!\w)['’](?:em|un)\b|\b(?:ain|shan)['’]t\b)",
+    re.IGNORECASE,
+)
+ARCHAIC_TARGET_WORDS = ARCHAIC_STRONG_WORDS | ARCHAIC_MILD_WORDS | frozenset({"wilt"})
+
+
+def _detect_archaic_level(text: str, tokens: list[Any]) -> tuple[int, set[str]]:
+    """检测句子古英语/重方言等级：2=强古体/重方言，1=轻度旧式文学词，0=现代英语；同时返回命中词集供目标词豁免。"""
+    level = 0
+    hit_words: set[str] = set()
+    if ARCHAIC_STRONG_RE.search(text):
+        level = 2
+        hit_words.add("__regex_strong__")
+    for tok in tokens:
+        if tok.is_punct or tok.is_space:
+            continue
+        raw_lower = tok.text.lower()
+        if raw_lower in ARCHAIC_STRONG_WORDS:
+            level = 2
+            hit_words.add(raw_lower)
+        elif tok.pos_ in {"VERB", "AUX"}:
+            if raw_lower == "art" or (raw_lower == "wilt" and tok.pos_ == "AUX"):
+                level = 2
+                hit_words.add(raw_lower)
+            elif raw_lower.endswith("eth") and len(raw_lower) >= 5:
+                level = 2
+                hit_words.add(raw_lower)
+        elif raw_lower in ARCHAIC_MILD_WORDS:
+            if level < 1:
+                level = 1
+            hit_words.add(raw_lower)
+    if ARCHAIC_MILD_RE.search(text):
+        if level < 1:
+            level = 1
+        hit_words.add("__regex_mild__")
+    return level, hit_words
+
 
 @dataclass(frozen=True)
 class SentenceRecord:
@@ -118,6 +189,7 @@ class CandidateItem:
     surface_form: str = ""             # 目标词在句中实际词形（小写），用于鼓励原形+变形搭配
     has_dialogue_tag: bool = False     # 是否包含 he said / she replied 类对话提示标签
     starts_with_pronoun: bool = False  # 是否以人称代词开头（避免两句起手式雷同）
+    archaic_level: int = 0             # 古英语/重方言等级：0=现代，1=轻度旧式，2=强古体/重方言
 
 
 @dataclass(frozen=True)
@@ -305,6 +377,16 @@ def _passes_hard_filter(sent: dict[str, Any]) -> tuple[bool, str, int]:
     if not VALID_ENDING_RE.search(text):
         return False, "", 0
 
+    # 若句子携带 tran_zh 字段（字典），顺手校验简繁译文非空，防止漏翻句入选例句；未携带时兼容跳过
+    if "tran_zh" in sent:
+        tran_zh = sent.get("tran_zh")
+        if not isinstance(tran_zh, dict):
+            return False, "", 0
+        zh_cn = tran_zh.get("zh_cn")
+        zh_tw = tran_zh.get("zh_tw")
+        if not (isinstance(zh_cn, str) and zh_cn.strip() and isinstance(zh_tw, str) and zh_tw.strip()):
+            return False, "", 0
+
     return True, text, word_count
 
 
@@ -421,7 +503,8 @@ def _cleanliness_score(
     propn_count: int,
     has_predicate: bool,
     word_count: int,
-    has_dialogue_tag: bool,
+    has_dialogue_tag: bool = False,
+    archaic_level: int = 0,
 ) -> float:
     score = 25.0
     stripped = LEADING_QUOTES_RE.sub("", text)
@@ -430,9 +513,12 @@ def _cleanliness_score(
     if not has_predicate:
         # 无谓语动词的短语/残句大幅降权，防止冒充简单句
         score -= 15.0
-    if has_dialogue_tag:
-        # 温和降低对话提示旁白标签（"he said / said Dorothy / asked Alice" 等）的占比，保持自然平衡而非禁止
-        score -= 14.0 if word_count <= 12 else 9.0
+    # 对话提示标签降权已统一收敛到 _pick_diverse_candidate 选句层面，此处不再重复扣分以免双重惩罚压低 score
+    if archaic_level >= 2:
+        # 面向现代英语学习者：强古英语/重方言句扣分，使其大幅后移且在跨书排序中处于弱势
+        score -= 20.0
+    elif archaic_level == 1:
+        score -= 8.0
     if (text.count("“") != text.count("”")) or (text.count('"') % 2 != 0):
         # 跨句对话中仅带半边引号的残缺句适度降权，优先选用语义独立的完整例句
         score -= 8.0
@@ -539,7 +625,7 @@ def extract_candidates(
         propn_count = 0
         content_entries: list[tuple[int, float]] = []
         fallback_entries: list[tuple[int, float]] = []
-        matched_words: dict[str, tuple[str, int, int, set[int]]] = {}
+        matched_words: dict[str, tuple[str, int, int, set[int], str]] = {}
 
         tokens = list(doc)
         for i, tok in enumerate(tokens):
@@ -560,7 +646,15 @@ def extract_candidates(
             else:
                 fallback_entries.append((i, tok_zipf))
 
-            db_word = vocab_map.get(lemma_lower) or vocab_map.get(raw_lower)
+            prefer_raw = (
+                tok.pos_ in {"ADJ", "NOUN", "ADV"}
+                and tok.tag_ not in {"NNS", "NNPS"}
+                and raw_lower != lemma_lower
+            )
+            if prefer_raw:
+                db_word = vocab_map.get(raw_lower) or vocab_map.get(lemma_lower)
+            else:
+                db_word = vocab_map.get(lemma_lower) or vocab_map.get(raw_lower)
             if db_word and db_word not in matched_words:
                 pos_tag = POS_MAP.get(tok.pos_, "other")
                 matched_words[db_word] = (pos_tag, tok.idx, tok.idx + len(raw_tok), {i}, raw_lower)
@@ -585,29 +679,32 @@ def extract_candidates(
 
         has_predicate = any(t.pos_ in {"VERB", "AUX"} for t in tokens)
         has_dialogue_tag = bool(DIALOGUE_TAG_RE.search(sent_rec.text))
+        sent_archaic_level, archaic_hits = _detect_archaic_level(sent_rec.text, tokens)
         sent_style = _classify_sentence_style(sent_rec.text)
         first_word_tok = next((t for t in tokens if not t.is_punct and not t.is_space), None)
         starts_with_pronoun = bool(first_word_tok is not None and first_word_tok.pos_ == "PRON")
 
         len_pts = _length_score(sent_rec.word_count)
         complex_len_pts = _complex_length_score(sent_rec.word_count)
-        clean_pts_tagged = _cleanliness_score(
+        clean_pts_modern = _cleanliness_score(
             sent_rec.text,
             propn_count,
             has_predicate,
             sent_rec.word_count,
-            has_dialogue_tag,
+            has_dialogue_tag=False,
+            archaic_level=0,
         )
-        clean_pts_untagged = (
+        clean_pts_sent = (
             _cleanliness_score(
                 sent_rec.text,
                 propn_count,
                 has_predicate,
                 sent_rec.word_count,
-                False,
+                has_dialogue_tag=False,
+                archaic_level=sent_archaic_level,
             )
-            if has_dialogue_tag
-            else clean_pts_tagged
+            if sent_archaic_level > 0
+            else clean_pts_modern
         )
 
         total_content_sum = sum(z for _, z in content_entries)
@@ -640,11 +737,18 @@ def extract_candidates(
                 mean_zipf = (total_fallback_sum - exc_f_sum) / rem_f_cnt if rem_f_cnt > 0 else 5.0
 
             bg_pts = _background_friendliness_score(mean_zipf)
-            is_speech_target = db_word.lower() in SPEECH_TAG_TARGET_LEMMAS
+            w_lower = db_word.lower()
+            is_speech_target = w_lower in SPEECH_TAG_TARGET_LEMMAS
             eff_has_dialogue_tag = False if is_speech_target else has_dialogue_tag
-            clean_pts = clean_pts_untagged if is_speech_target else clean_pts_tagged
-            total_score = max(0, min(100, int(round(len_pts + bg_pts + clean_pts))))
-            c_score = _complex_pool_score(complex_len_pts, clean_pts, mean_zipf, sent_complexity)
+            is_archaic_exempt = (
+                w_lower in ARCHAIC_TARGET_WORDS
+                and (w_lower in ARCHAIC_STRONG_WORDS or archaic_hits == {w_lower})
+            )
+            eff_archaic_level = 0 if is_archaic_exempt else sent_archaic_level
+            clean_pts = clean_pts_modern if eff_archaic_level == 0 else clean_pts_sent
+            archaic_score_adj = -15 if eff_archaic_level >= 2 else 0
+            total_score = max(0, min(100, int(round(len_pts + bg_pts + clean_pts)) + archaic_score_adj))
+            c_score = max(0, min(100, _complex_pool_score(complex_len_pts, clean_pts, mean_zipf, sent_complexity) + archaic_score_adj))
 
             candidates_by_word[db_word].append(
                 CandidateItem(
@@ -663,6 +767,7 @@ def extract_candidates(
                     surface_form=surface_form,
                     has_dialogue_tag=eff_has_dialogue_tag,
                     starts_with_pronoun=starts_with_pronoun,
+                    archaic_level=eff_archaic_level,
                 )
             )
 
@@ -718,6 +823,11 @@ def _pick_diverse_candidate(
         if avoid_dialogue_tag and c.has_dialogue_tag:
             # 避免两句都出现 "he said / she replied" 类对话提示标签
             prio -= 12.0
+        if c.archaic_level >= 2:
+            # 强古英语/重方言大幅软降权：只要存在任何现代候选（即便已被其他词复用）就绝不入选，无现代候选时仍保词不丢
+            prio -= 120.0
+        elif c.archaic_level == 1:
+            prio -= 25.0
         if avoid_pronoun_start is not None and c.starts_with_pronoun != avoid_pronoun_start:
             # 鼓励两句起手式不同，减少连续 "He ... / She ..." 单调感
             prio += 4.0
@@ -751,7 +861,7 @@ def select_top_sentences(
     word_order.sort(key=lambda w: (len(candidates_by_word[w]), rng.random()))
 
     sentence_usage: dict[str, int] = defaultdict(int)
-    selected_by_word: dict[str, list[CandidateItem]] = {}
+    selected_by_word: dict[str, list[tuple[CandidateItem, int]]] = {}
     full_count_words = 0
     single_only_words = 0
 
@@ -763,10 +873,19 @@ def select_top_sentences(
         word_lower = word.lower()
         simple_pool = [c for c in cands if c.complexity < COMPLEXITY_THRESHOLD]
         complex_pool = [c for c in cands if c.complexity >= COMPLEXITY_THRESHOLD]
-        selected: list[CandidateItem] = []
+        has_modern_all = any(c.archaic_level < 2 for c in cands)
+        has_modern_simple = any(c.archaic_level < 2 for c in simple_pool)
+        has_modern_complex = any(c.archaic_level < 2 for c in complex_pool)
+        use_split_pools = (
+            max_per_word >= 2
+            and bool(simple_pool)
+            and bool(complex_pool)
+            and ((has_modern_simple and has_modern_complex) or not has_modern_all)
+        )
+        selected: list[tuple[CandidateItem, int]] = []
         used_sids: set[str] = set()
 
-        if max_per_word >= 2 and simple_pool and complex_pool:
+        if use_split_pools:
             # 黄金搭配：第 1 句清爽基础句（轻偏好原形） + 第 2 句丰富进阶句（跨章节、跨词性、跨句式、跨词形、防撞句）
             first = _pick_diverse_candidate(
                 simple_pool,
@@ -777,7 +896,7 @@ def select_top_sentences(
                 prefer_base_form=word_lower,
             )
             if first is not None:
-                selected.append(first)
+                selected.append((first, first.score))
                 used_sids.add(first.sentence_id)
                 second = _pick_diverse_candidate(
                     complex_pool,
@@ -793,50 +912,53 @@ def select_top_sentences(
                     avoid_pronoun_start=first.starts_with_pronoun,
                 )
                 if second is not None:
-                    selected.append(second)
+                    selected.append((second, second.complex_score))
                     used_sids.add(second.sentence_id)
         else:
-            # 仅单池有候选（或 max_per_word == 1）：优先拉开复杂度差距 + 跨章节 + 跨句式 + 跨词形 + 防撞句
+            # 单池候选 / 跨池现代句兜底（避免某池全是古英语时硬凑古句）：记录实际打分池分数
             only_complex = bool(complex_pool and not simple_pool)
+            use_complex = only_complex or (has_modern_complex and not has_modern_simple)
             first = _pick_diverse_candidate(
                 cands,
                 rng,
                 sentence_usage,
                 used_sids,
-                for_complex=only_complex,
+                for_complex=use_complex,
                 prefer_base_form=word_lower,
             )
             if first is not None:
-                selected.append(first)
+                selected.append((first, first.complex_score if use_complex else first.score))
                 used_sids.add(first.sentence_id)
             if max_per_word >= 2 and selected:
+                first_cand = selected[0][0]
                 second = _pick_diverse_candidate(
                     cands,
                     rng,
                     sentence_usage,
                     used_sids,
-                    for_complex=only_complex,
-                    avoid_chapter=selected[0].chapter_id,
-                    prefer_diff_pos=selected[0].pos,
-                    avoid_style=selected[0].style,
-                    avoid_surface_form=selected[0].surface_form,
-                    avoid_dialogue_tag=selected[0].has_dialogue_tag,
-                    avoid_pronoun_start=selected[0].starts_with_pronoun,
-                    contrast_complexity=selected[0].complexity,
+                    for_complex=use_complex,
+                    avoid_chapter=first_cand.chapter_id,
+                    prefer_diff_pos=first_cand.pos,
+                    avoid_style=first_cand.style,
+                    avoid_surface_form=first_cand.surface_form,
+                    avoid_dialogue_tag=first_cand.has_dialogue_tag,
+                    avoid_pronoun_start=first_cand.starts_with_pronoun,
+                    contrast_complexity=first_cand.complexity,
                 )
                 if second is not None:
-                    selected.append(second)
+                    selected.append((second, second.complex_score if use_complex else second.score))
                     used_sids.add(second.sentence_id)
 
         # 若 max_per_word > 2，继续补齐
         while len(selected) < max_per_word:
-            prev = selected[-1] if selected else None
+            prev = selected[-1][0] if selected else None
+            use_complex_nxt = (len(selected) % 2 == 1)
             nxt = _pick_diverse_candidate(
                 cands,
                 rng,
                 sentence_usage,
                 used_sids,
-                for_complex=(len(selected) % 2 == 1),
+                for_complex=use_complex_nxt,
                 avoid_chapter=prev.chapter_id if prev else None,
                 prefer_diff_pos=prev.pos if prev else None,
                 avoid_style=prev.style if prev else None,
@@ -846,10 +968,10 @@ def select_top_sentences(
             )
             if nxt is None:
                 break
-            selected.append(nxt)
+            selected.append((nxt, nxt.complex_score if use_complex_nxt else nxt.score))
             used_sids.add(nxt.sentence_id)
 
-        for cand in selected:
+        for cand, _ in selected:
             sentence_usage[cand.sentence_id] += 1
 
         selected_by_word[word] = selected
@@ -860,7 +982,7 @@ def select_top_sentences(
 
     items: list[dict[str, Any]] = []
     for word in sorted(selected_by_word.keys(), key=lambda w: (w.lower(), w)):
-        for rank, cand in enumerate(selected_by_word[word], start=1):
+        for rank, (cand, used_score) in enumerate(selected_by_word[word], start=1):
             items.append(
                 {
                     "word": cand.word,
@@ -868,7 +990,7 @@ def select_top_sentences(
                     "sentence_id": cand.sentence_id,
                     "pos": cand.pos,
                     "rank_in_book": rank,
-                    "score": cand.score,
+                    "score": used_score,
                     "char_start": cand.char_start,
                     "char_end": cand.char_end,
                 }
