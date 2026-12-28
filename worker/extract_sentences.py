@@ -468,21 +468,27 @@ SUBORDINATE_CLAUSE_DEPS = {"advcl", "relcl", "ccomp", "xcomp", "acl", "csubj", "
 
 
 def _length_score(word_count: int) -> float:
-    """基础句池长度分：偏好 6~20 词清爽完整句，4~5 词地道短句平滑衔接，过长则递减。"""
-    if 6 <= word_count <= 20:
+    """基础句池长度分：偏好 6~16 词清爽完整句，4~5 词地道短句平滑衔接，17~24 词温和递减，25~42 词加速降权。"""
+    if 6 <= word_count <= 16:
         return 40.0
     if word_count < 6:
-        return max(32.0, 40.0 - (6 - word_count) * 3.0)
-    return max(18.0, 40.0 - (word_count - 20) * 1.5)
+        return max(34.0, 40.0 - (6 - word_count) * 3.0)
+    if word_count <= 24:
+        return 40.0 - (word_count - 16) * 1.5
+    return max(8.0, 28.0 - (word_count - 24) * 2.0)
 
 
 def _complex_length_score(word_count: int) -> float:
-    """进阶复杂句池长度分：14~36 词给予满分（覆盖丰富从句/非谓语结构），37~42 词轻微递减。"""
-    if 14 <= word_count <= 36:
+    """进阶复杂句池长度分：重点保护 12~26 词中长丰富句（12~24 词满分、25~26 词近满分），27~42 词明显软降权。"""
+    if 12 <= word_count <= 24:
         return 40.0
-    if word_count < 14:
-        return max(24.0, 40.0 - (14 - word_count) * 1.8)
-    return max(31.0, 40.0 - (word_count - 36) * 1.5)
+    if word_count < 12:
+        return max(26.0, 40.0 - (12 - word_count) * 2.0)
+    if word_count <= 26:
+        return 40.0 - (word_count - 24) * 1.0
+    if word_count <= 32:
+        return 38.0 - (word_count - 26) * 2.5
+    return max(6.0, 23.0 - (word_count - 32) * 2.5)
 
 
 def _classify_sentence_style(text: str) -> str:
@@ -792,6 +798,7 @@ def _pick_diverse_candidate(
     avoid_surface_form: str | None = None,
     avoid_dialogue_tag: bool = False,
     avoid_pronoun_start: bool | None = None,
+    avoid_long_sentence: bool = False,
     contrast_complexity: int | None = None,
 ) -> CandidateItem | None:
     """在候选池中兼顾高质量、全局防撞句、跨章节/跨词性/跨句式风格/跨词形与随机多样性，抽取 1 条例句。"""
@@ -828,6 +835,15 @@ def _pick_diverse_candidate(
             prio -= 120.0
         elif c.archaic_level == 1:
             prio -= 25.0
+        if c.word_count >= 33:
+            # 超长句（33~42 词）强软降权：有更短候选时尽量避开，无替代候选时仍正常保留不丢词
+            prio -= 32.0
+        elif c.word_count >= 27:
+            # 较长句（27~32 词）温和软降权；21~26 词中长句不扣分，保留丰富语法多样性
+            prio -= 10.0
+        if avoid_long_sentence and c.word_count >= 27:
+            # 同一词若前一句已偏长（>=22 词），进一步避免再搭一条长句造成阅读疲劳
+            prio -= 8.0
         if avoid_pronoun_start is not None and c.starts_with_pronoun != avoid_pronoun_start:
             # 鼓励两句起手式不同，减少连续 "He ... / She ..." 单调感
             prio += 4.0
@@ -910,6 +926,7 @@ def select_top_sentences(
                     avoid_surface_form=first.surface_form,
                     avoid_dialogue_tag=first.has_dialogue_tag,
                     avoid_pronoun_start=first.starts_with_pronoun,
+                    avoid_long_sentence=(first.word_count >= 22),
                 )
                 if second is not None:
                     selected.append((second, second.complex_score))
@@ -943,6 +960,7 @@ def select_top_sentences(
                     avoid_surface_form=first_cand.surface_form,
                     avoid_dialogue_tag=first_cand.has_dialogue_tag,
                     avoid_pronoun_start=first_cand.starts_with_pronoun,
+                    avoid_long_sentence=(first_cand.word_count >= 22),
                     contrast_complexity=first_cand.complexity,
                 )
                 if second is not None:
@@ -965,6 +983,7 @@ def select_top_sentences(
                 avoid_surface_form=prev.surface_form if prev else None,
                 avoid_dialogue_tag=prev.has_dialogue_tag if prev else False,
                 avoid_pronoun_start=prev.starts_with_pronoun if prev else None,
+                avoid_long_sentence=(prev.word_count >= 22) if prev else False,
             )
             if nxt is None:
                 break
