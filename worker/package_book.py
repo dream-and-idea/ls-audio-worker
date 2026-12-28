@@ -156,14 +156,14 @@ def validate_and_collect_book(
         if uv is not None:
             if not isinstance(uv, str):
                 errors.append(f"book.json.{url_field} 必须是字符串: {uv!r}")
-            elif len(uv) > 500:
-                errors.append(f"book.json.{url_field} 长度 {len(uv)} 超过后端数据库上限 500")
+            elif len(uv.strip()) > 1000:
+                errors.append(f"book.json.{url_field} 长度 {len(uv.strip())} 超过后端数据库上限 1000")
 
-    # api.0036 电子书文本来源与授权字段校验
+    # api.0036 / api.0037 电子书文本来源与授权字段校验
     for lic_field, lic_max in (
-        ("text_source", 120),
-        ("text_license", 160),
-        ("text_license_url", 300),
+        ("text_source", 255),
+        ("text_license", 255),
+        ("text_license_url", 1000),
     ):
         lv = book_meta.get(lic_field)
         if lv is not None:

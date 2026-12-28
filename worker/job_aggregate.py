@@ -325,13 +325,13 @@ def _build_license_evidence(
         if raw_date:
             recorded_date = str(raw_date).strip()[:32]
 
-    license_url = str(audio_meta.get("license_url") or "").strip()[:300]
+    license_url = str(audio_meta.get("license_url") or "").strip()[:1000]
     if not license_url:
         raw_lurl = snapshot.get("licenseurl")
         if isinstance(raw_lurl, list):
             raw_lurl = raw_lurl[0] if raw_lurl else ""
         if raw_lurl:
-            license_url = str(raw_lurl).strip()[:300]
+            license_url = str(raw_lurl).strip()[:1000]
     if license_url.lower().startswith("http://creativecommons.org/"):
         license_url = "https://" + license_url[len("http://"):]
 
@@ -374,17 +374,17 @@ def _infer_text_license_defaults(text_url: str) -> tuple[str, str, str]:
 
 
 def _build_text_license_evidence(book_meta: dict[str, Any]) -> dict[str, Any]:
-    text_url = str(book_meta.get("text_url") or "").strip()[:500]
+    text_url = str(book_meta.get("text_url") or "").strip()[:1000]
     p_src, p_lic, p_lurl = _infer_text_license_defaults(text_url)
     return {
         "schema_version": 1,
         "book_id": str(book_meta.get("book_id") or "").strip(),
         "title": str(book_meta.get("title") or "").strip(),
         "author": str(book_meta.get("author") or "").strip(),
-        "text_source": (str(book_meta.get("text_source") or "").strip() or p_src)[:120],
+        "text_source": (str(book_meta.get("text_source") or "").strip() or p_src)[:255],
         "text_url": text_url,
-        "text_license": (str(book_meta.get("text_license") or "").strip() or p_lic)[:160],
-        "text_license_url": (str(book_meta.get("text_license_url") or "").strip() or p_lurl)[:300],
+        "text_license": (str(book_meta.get("text_license") or "").strip() or p_lic)[:255],
+        "text_license_url": (str(book_meta.get("text_license_url") or "").strip() or p_lurl)[:1000],
         "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "notes": "",
     }
