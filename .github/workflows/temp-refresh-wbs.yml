@@ -4,20 +4,20 @@ on:
   workflow_dispatch:
     inputs:
       books:
-        description: "Comma-separated book_ids (e.g. b1 or b1,b16); leave empty for all 24 books"
+        description: "Comma-separated book_ids (e.g. b1 or b1,b16); leave empty or 'all' for all 24 books"
         required: false
         type: string
-        default: "b1"
+        default: ""
       dry_run:
         description: "Read-only dry run (full extract + ffmpeg slice + verify, ZERO R2 writes or CDN purge)"
         required: false
         type: boolean
-        default: true
+        default: false
       purge_cdn:
         description: "Purge Cloudflare CDN cache after live upload (ignored when dry_run=true)"
         required: false
         type: boolean
-        default: false
+        default: true
 
 concurrency:
   group: temp-wbs-refresh-${{ github.run_id }}

@@ -183,7 +183,7 @@ def stage_discover() -> int:
         vers_by_book[bid][ver] = vers_by_book[bid].get(ver, 0) + 1
 
     raw_filter = os.getenv("BOOKS_FILTER", "").strip()
-    if raw_filter:
+    if raw_filter and raw_filter.lower() != "all":
         wanted = [b.strip().lower() for b in raw_filter.split(",") if b.strip()]
         missing = [b for b in wanted if b not in vers_by_book]
         if missing:
