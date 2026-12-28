@@ -24,9 +24,9 @@ from worker.common import load_project_env
 DEFAULT_VOCAB_PATH = Path("/tmp/vocab.json")
 
 MIN_DURATION_MS = 1_000
-MAX_DURATION_MS = 16_000
-MIN_WORD_COUNT = 6
-MAX_WORD_COUNT = 30
+MAX_DURATION_MS = 20_000
+MIN_WORD_COUNT = 4
+MAX_WORD_COUNT = 42
 MIN_WORDS_PER_SEC = 0.9     # 过慢通常是夹杂超长静音或时间戳对齐异常
 MAX_WORDS_PER_SEC = 6.0     # 过快通常是时间戳对齐截断异常
 COMPLEXITY_THRESHOLD = 36   # <36 归入清爽简单句池，>=36 归入进阶复杂句池（拉开两句体感层次）
@@ -386,12 +386,21 @@ SUBORDINATE_CLAUSE_DEPS = {"advcl", "relcl", "ccomp", "xcomp", "acl", "csubj", "
 
 
 def _length_score(word_count: int) -> float:
-    # 8~24 词均给予满分，既照顾 8~13 词的完整简单句，也不压低 15~24 词的复杂句
-    if 8 <= word_count <= 24:
+    """基础句池长度分：偏好 6~20 词清爽完整句，4~5 词地道短句平滑衔接，过长则递减。"""
+    if 6 <= word_count <= 20:
         return 40.0
-    if word_count < 8:
-        return max(28.0, 40.0 - (8 - word_count) * 4.0)
-    return max(24.0, 40.0 - (word_count - 24) * 2.5)
+    if word_count < 6:
+        return max(32.0, 40.0 - (6 - word_count) * 3.0)
+    return max(18.0, 40.0 - (word_count - 20) * 1.5)
+
+
+def _complex_length_score(word_count: int) -> float:
+    """进阶复杂句池长度分：14~36 词给予满分（覆盖丰富从句/非谓语结构），37~42 词轻微递减。"""
+    if 14 <= word_count <= 36:
+        return 40.0
+    if word_count < 14:
+        return max(24.0, 40.0 - (14 - word_count) * 1.8)
+    return max(31.0, 40.0 - (word_count - 36) * 1.5)
 
 
 def _classify_sentence_style(text: str) -> str:
@@ -581,6 +590,7 @@ def extract_candidates(
         starts_with_pronoun = bool(first_word_tok is not None and first_word_tok.pos_ == "PRON")
 
         len_pts = _length_score(sent_rec.word_count)
+        complex_len_pts = _complex_length_score(sent_rec.word_count)
         clean_pts_tagged = _cleanliness_score(
             sent_rec.text,
             propn_count,
@@ -634,7 +644,7 @@ def extract_candidates(
             eff_has_dialogue_tag = False if is_speech_target else has_dialogue_tag
             clean_pts = clean_pts_untagged if is_speech_target else clean_pts_tagged
             total_score = max(0, min(100, int(round(len_pts + bg_pts + clean_pts))))
-            c_score = _complex_pool_score(len_pts, clean_pts, mean_zipf, sent_complexity)
+            c_score = _complex_pool_score(complex_len_pts, clean_pts, mean_zipf, sent_complexity)
 
             candidates_by_word[db_word].append(
                 CandidateItem(
