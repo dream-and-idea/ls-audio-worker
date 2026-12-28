@@ -67,12 +67,24 @@ BOILERPLATE_RE = re.compile(
     r"|\bend\s+of\s+(?:the\s+)?(?:chapter|book|section)\b|^\s*chapter\s+(?:[ivxlcdm]+|\d+)\b)",
     re.IGNORECASE,
 )
-# 识别重复单调的对话提示标签（如 "he said" / "said she" / "she replied"），适度降权但不一刀切禁用
+# 识别重复单调的对话提示旁白标签（覆盖代词与人名，如 "he said" / "said Dorothy" / "“...,” asked Alice"），温和降权平衡占比而非禁用
+_SPEECH_VERBS_PATTERN = (
+    r"(?:said|replied|answered|asked|cried|exclaimed|whispered|murmured|muttered|"
+    r"returned|added|continued|shouted|inquired|remarked|observed|repeated)"
+)
 DIALOGUE_TAG_RE = re.compile(
-    r"(?:\b(?:he|she|i|they|it)\s+(?:said|replied|answered|asked|cried|exclaimed|whispered|murmured|muttered|returned|added)\b"
-    r"|\b(?:said|replied|answered|asked|cried|exclaimed|whispered|murmured|muttered|returned)\s+(?:he|she|i|they|the\s+[a-z]+)\b)",
+    rf"(?:[”\"’']\s*{_SPEECH_VERBS_PATTERN}\b"
+    rf"|\b(?:he|she|i|they|it)\s+{_SPEECH_VERBS_PATTERN}\b"
+    rf"|\b{_SPEECH_VERBS_PATTERN}\s+(?:he|she|i|they|it|the\s+[a-z]+|(?:Mr|Mrs|Ms|Miss|Dr|Sir|Lady|Captain|Uncle|Aunt)\.?\s+[A-Z][a-z]+|[A-Z][a-z]+)\b"
+    rf"|\b(?:[A-Z][a-z]+|the\s+[a-z]+)\s+{_SPEECH_VERBS_PATTERN}(?:\s+to\s+\w+)?\s*[,:]\s*[“\"])",
     re.IGNORECASE,
 )
+# 当目标学习单词本身就是这类说话动词时，不施加对话旁白降权，确保这些词自身仍能选到最地道例句
+SPEECH_TAG_TARGET_LEMMAS = frozenset({
+    "say", "said", "reply", "answer", "ask", "cry", "exclaim", "whisper",
+    "murmur", "mutter", "return", "add", "continue", "shout", "inquire",
+    "remark", "observe", "repeat",
+})
 QUOTE_CHAR_RE = re.compile(r'["“”]')
 
 
@@ -410,8 +422,11 @@ def _cleanliness_score(
         # 无谓语动词的短语/残句大幅降权，防止冒充简单句
         score -= 15.0
     if has_dialogue_tag:
-        # 短句里夹杂 "he said / she replied" 信息密度偏低，重点降权；长句仅轻微降权，保留优质对话
-        score -= 11.0 if word_count <= 11 else 3.5
+        # 温和降低对话提示旁白标签（"he said / said Dorothy / asked Alice" 等）的占比，保持自然平衡而非禁止
+        score -= 14.0 if word_count <= 12 else 9.0
+    if (text.count("“") != text.count("”")) or (text.count('"') % 2 != 0):
+        # 跨句对话中仅带半边引号的残缺句适度降权，优先选用语义独立的完整例句
+        score -= 8.0
     if "(" in text or ")" in text:
         score -= 5.0
     if "[" in text or "]" in text:
@@ -566,12 +581,23 @@ def extract_candidates(
         starts_with_pronoun = bool(first_word_tok is not None and first_word_tok.pos_ == "PRON")
 
         len_pts = _length_score(sent_rec.word_count)
-        clean_pts = _cleanliness_score(
+        clean_pts_tagged = _cleanliness_score(
             sent_rec.text,
             propn_count,
             has_predicate,
             sent_rec.word_count,
             has_dialogue_tag,
+        )
+        clean_pts_untagged = (
+            _cleanliness_score(
+                sent_rec.text,
+                propn_count,
+                has_predicate,
+                sent_rec.word_count,
+                False,
+            )
+            if has_dialogue_tag
+            else clean_pts_tagged
         )
 
         total_content_sum = sum(z for _, z in content_entries)
@@ -604,6 +630,9 @@ def extract_candidates(
                 mean_zipf = (total_fallback_sum - exc_f_sum) / rem_f_cnt if rem_f_cnt > 0 else 5.0
 
             bg_pts = _background_friendliness_score(mean_zipf)
+            is_speech_target = db_word.lower() in SPEECH_TAG_TARGET_LEMMAS
+            eff_has_dialogue_tag = False if is_speech_target else has_dialogue_tag
+            clean_pts = clean_pts_untagged if is_speech_target else clean_pts_tagged
             total_score = max(0, min(100, int(round(len_pts + bg_pts + clean_pts))))
             c_score = _complex_pool_score(len_pts, clean_pts, mean_zipf, sent_complexity)
 
@@ -622,7 +651,7 @@ def extract_candidates(
                     complex_score=c_score,
                     style=sent_style,
                     surface_form=surface_form,
-                    has_dialogue_tag=has_dialogue_tag,
+                    has_dialogue_tag=eff_has_dialogue_tag,
                     starts_with_pronoun=starts_with_pronoun,
                 )
             )
@@ -667,11 +696,15 @@ def _pick_diverse_candidate(
         if prefer_diff_pos is not None and c.pos != prefer_diff_pos:
             prio += 8.0
         if avoid_style is not None and c.style != avoid_style:
-            # 鼓励搭配不同句式风格（例如：叙述句 + 疑问/感叹/生动对话），打破全篇平铺直叙
-            prio += 10.0
+            # 鼓励搭配不同句式风格（疑问/感叹/无旁白标签的干净对话），避免倒贴加分拉高带 "said X" 旁白的对话句
+            if not c.has_dialogue_tag:
+                prio += 10.0
         if avoid_surface_form is not None and c.surface_form and c.surface_form != avoid_surface_form:
             # 鼓励同一单词两句覆盖不同词形（如原形 + 过去式/复数/分词）
             prio += 6.0
+        if c.has_dialogue_tag:
+            # 轻度软降权：有干净非旁白候选时优先选干净句，但仍保留足够比例且绝不丢词
+            prio -= 10.0
         if avoid_dialogue_tag and c.has_dialogue_tag:
             # 避免两句都出现 "he said / she replied" 类对话提示标签
             prio -= 12.0
@@ -686,8 +719,8 @@ def _pick_diverse_candidate(
     scored.sort(key=lambda x: (-x[0], x[1]))
     best_prio = scored[0][0]
 
-    # 在接近最优优先级的优质候选中随机抽样（既保质量与防撞句，又打破千篇一律）
-    top_band = [item for item in scored if item[0] >= best_prio - 10.0]
+    # 在接近最优优先级的优质候选中随机抽样（既保质量与防撞句，又防止被降权的旁白句轻易混入随机池）
+    top_band = [item for item in scored if item[0] >= best_prio - 7.0]
     rng.shuffle(top_band)
     sample_pool = top_band[:RANDOM_POOL_SIZE]
     return rng.choice(sample_pool)[2]
