@@ -41,7 +41,15 @@ from worker.r2_io import (
     r2_list_objects,
     r2_put_file,
     r2_put_json,
+    r2_upload_directory,
 )
+
+
+def _is_text_only_book(meta: dict[str, Any], manifest_entry: dict[str, Any] | None = None) -> bool:
+    m_mode = str(meta.get("audio_mode") or "").strip().lower()
+    mi_mode = str((manifest_entry or {}).get("audio_mode") or "").strip().lower()
+    raw_av = str(meta.get("audio_version") or "").strip().lower()
+    return m_mode == "text_only" or mi_mode == "text_only" or (meta.get("has_audio") is False and not raw_av)
 
 
 def _estimate_book_duration_sec(book_dir: Path, manifest_entry: dict[str, Any] | None) -> int:
@@ -144,6 +152,8 @@ def main() -> int:
         def _sort_key(bd: Path) -> tuple[str, int, str]:
             m = read_book_meta(bd)
             bid = str(m.get("book_id") or "").strip()
+            if _is_text_only_book(m):
+                return (bid, 0, bd.name.lower())
             av = normalize_book_audio_version(m.get("audio_version"))
             return (bid, parse_audio_version_num(av), bd.name.lower())
 
@@ -152,15 +162,22 @@ def main() -> int:
         m_lookup: dict[tuple[str, str], dict[str, Any]] = {}
         for it in (manifest.get("items") or []):
             bid = str(it.get("book_id") or "").strip()
-            av = normalize_book_audio_version(it.get("audio_version"))
-            m_lookup[(bid, av)] = it
+            if str(it.get("audio_mode") or "").strip().lower() == "text_only":
+                m_lookup[(bid, "")] = it
+            else:
+                av = normalize_book_audio_version(it.get("audio_version"))
+                m_lookup[(bid, av)] = it
 
         selected_dirs: list[Path] = []
         for bd in book_dirs:
             m = read_book_meta(bd)
             bid = str(m.get("book_id") or "").strip()
-            av = normalize_book_audio_version(m.get("audio_version"))
-            book_key = f"{bid}__{av}"
+            is_to = _is_text_only_book(m, m_lookup.get((bid, "")))
+            if is_to:
+                book_key = f"{bid}__text_only"
+            else:
+                av = normalize_book_audio_version(m.get("audio_version"))
+                book_key = f"{bid}__{av}"
             if book_filter and bid.lower() not in book_filter and book_key.lower() not in book_filter:
                 continue
             selected_dirs.append(bd)
@@ -180,20 +197,40 @@ def main() -> int:
         for bd in selected_dirs:
             m = read_book_meta(bd)
             bid = str(m.get("book_id") or "").strip()
-            av = normalize_book_audio_version(m.get("audio_version"))
-            book_key = f"{bid}__{av}"
-            mi = m_lookup.get((bid, av))
-            est_sec = _estimate_book_duration_sec(bd, mi)
-            overwrite_audio = bool((mi or {}).get("overwrite_audio", False)) or (os.getenv("FORCE_OVERWRITE", "").lower() == "true")
-            audio_meta_by_key[book_key] = _extract_audio_meta(m, mi)
-            entry = {
-                "book_id": bid,
-                "audio_version": av,
-                "book_key": book_key,
-                "dir_name": bd.name,
-                "estimated_duration_sec": est_sec,
-                "overwrite_audio": overwrite_audio,
-            }
+            is_to = _is_text_only_book(m, m_lookup.get((bid, "")))
+            if is_to:
+                av = ""
+                book_key = f"{bid}__text_only"
+                mi = m_lookup.get((bid, ""))
+                est_sec = 0
+                overwrite_audio = False
+                entry = {
+                    "book_id": bid,
+                    "audio_version": "",
+                    "audio_mode": "text_only",
+                    "has_audio": False,
+                    "book_key": book_key,
+                    "dir_name": bd.name,
+                    "estimated_duration_sec": 0,
+                    "overwrite_audio": False,
+                }
+            else:
+                av = normalize_book_audio_version(m.get("audio_version"))
+                book_key = f"{bid}__{av}"
+                mi = m_lookup.get((bid, av))
+                est_sec = _estimate_book_duration_sec(bd, mi)
+                overwrite_audio = bool((mi or {}).get("overwrite_audio", False)) or (os.getenv("FORCE_OVERWRITE", "").lower() == "true")
+                audio_meta_by_key[book_key] = _extract_audio_meta(m, mi)
+                entry = {
+                    "book_id": bid,
+                    "audio_version": av,
+                    "audio_mode": str(m.get("audio_mode") or "book"),
+                    "has_audio": True,
+                    "book_key": book_key,
+                    "dir_name": bd.name,
+                    "estimated_duration_sec": est_sec,
+                    "overwrite_audio": overwrite_audio,
+                }
             all_candidates.append(entry)
             try:
                 validate_and_collect_book(book_dir=bd, sentences_json=None)
@@ -207,6 +244,8 @@ def main() -> int:
                     {
                         "book_id": bid,
                         "audio_version": av,
+                        "audio_mode": entry["audio_mode"],
+                        "has_audio": entry["has_audio"],
                         "book_key": book_key,
                         "dir_name": bd.name,
                         "title": str(m.get("title") or bid),
@@ -217,6 +256,41 @@ def main() -> int:
                     },
                 )
                 continue
+
+            if is_to:
+                # 纯文本书无需加载 vocab.json / spaCy，也无需派发 process-audio；直接写入 staging results 交由 aggregate 归档与裁封面
+                r2_upload_directory(
+                    client,
+                    priv_bucket,
+                    bd,
+                    f"staging/{job_id}/results/{book_key}/book_json",
+                    workers=8,
+                )
+                r2_put_json(
+                    client,
+                    priv_bucket,
+                    f"staging/{job_id}/results/{book_key}/book_result.json",
+                    {
+                        "book_id": bid,
+                        "audio_version": "",
+                        "audio_mode": "text_only",
+                        "has_audio": False,
+                        "book_key": book_key,
+                        "dir_name": bd.name,
+                        "title": str(m.get("title") or bid),
+                        "status": "ok",
+                        "overwrite_audio": False,
+                        "chapters_expected": len(m.get("chapters") or []),
+                        "total_chapters": int(m.get("total_chapters") or len(m.get("chapters") or [])),
+                        "total_sentences": int(m.get("total_sentences") or 0),
+                        "total_words": int(m.get("total_words") or 0),
+                        "total_duration_ms": 0,
+                        "total_sec": 0.0,
+                    },
+                )
+                print(f"[OK] Pre-flight passed for plain-text book {book_key} ({bd.name}); bypassing process-audio matrix.")
+                continue
+
             valid_candidates.append({**entry, "bd": bd, "meta": m})
 
         rebuilding_v1_bids = {
@@ -399,7 +473,10 @@ def main() -> int:
         )
 
         if not matrix_entries:
-            print("[WARN] No valid book-version jobs survived pre-flight validation.")
+            if any(it.get("audio_mode") == "text_only" for it in all_candidates):
+                print("[INFO] No audio matrix items; proceeding directly to aggregate for plain-text book(s).")
+            else:
+                print("[WARN] No valid book-version jobs survived pre-flight validation.")
             _write_gh_output("has_items", "false")
             _write_gh_output("has_plan_items", "true" if plan_items else "false")
             _write_gh_output("source_prefix", source_used)

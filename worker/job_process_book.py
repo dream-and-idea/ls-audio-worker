@@ -324,6 +324,7 @@ def main() -> int:
                 "title": str(meta.get("title") or book_id),
                 "status": "ok",
                 "overwrite_audio": overwrite_audio,
+                "reused_existing_text": bool(meta.get("reused_existing_text", False)),
                 "chapters_rendered": ch_res.normalized_ok,
                 "chapters_expected": ch_res.total_expected,
                 "sentences_sliced": sent_res.sliced_ok,

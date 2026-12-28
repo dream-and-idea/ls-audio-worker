@@ -64,6 +64,7 @@ from worker.r2_io import (
 _STRIP_BOOK_KEYS = {
     "audio_url", "total_duration_ms", "audio_version", "audio_mode",
     "audio_urls", "overwrite_audio", "source_audio_urls", "audio_rendered",
+    "has_audio", "reuse_existing_text", "reused_existing_text", "skip_translate",
 }
 _STRIP_SECTION_KEYS = {
     "duration_ms", "trim_segments", "trim_start_ms", "trim_end_ms",
@@ -355,6 +356,40 @@ def _build_license_evidence(
     return evidence, recorded_date, license_url
 
 
+def _infer_text_license_defaults(text_url: str) -> tuple[str, str, str]:
+    low = str(text_url or "").strip().lower()
+    if "standardebooks.org" in low:
+        return (
+            "Standard Ebooks",
+            "CC0 1.0 Universal (Public Domain Dedication)",
+            "https://creativecommons.org/publicdomain/zero/1.0/",
+        )
+    if "gutenberg.org" in low:
+        return (
+            "Project Gutenberg",
+            "Public Domain (Project Gutenberg License)",
+            "https://www.gutenberg.org/policy/license.html",
+        )
+    return ("", "", "")
+
+
+def _build_text_license_evidence(book_meta: dict[str, Any]) -> dict[str, Any]:
+    text_url = str(book_meta.get("text_url") or "").strip()[:500]
+    p_src, p_lic, p_lurl = _infer_text_license_defaults(text_url)
+    return {
+        "schema_version": 1,
+        "book_id": str(book_meta.get("book_id") or "").strip(),
+        "title": str(book_meta.get("title") or "").strip(),
+        "author": str(book_meta.get("author") or "").strip(),
+        "text_source": (str(book_meta.get("text_source") or "").strip() or p_src)[:120],
+        "text_url": text_url,
+        "text_license": (str(book_meta.get("text_license") or "").strip() or p_lic)[:160],
+        "text_license_url": (str(book_meta.get("text_license_url") or "").strip() or p_lurl)[:300],
+        "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "notes": "",
+    }
+
+
 def _write_step_summary(summary: dict[str, Any]) -> None:
     path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
     if not path:
@@ -378,8 +413,9 @@ def _write_step_summary(summary: dict[str, Any]) -> None:
         cov_s = cov.get("status", "-")
         t_s = f"{r.get('total_sec', 0):.0f}s" if r.get("total_sec") else "-"
         note = r.get("error") or cov.get("message") or ""
+        ver_label = r.get("audio_version") or ("text_only" if r.get("audio_mode") == "text_only" else "-")
         lines.append(
-            f"| `{r['book_id']}` | `{r['audio_version']}` | `{r['status']}` | {r.get('timelines_archived', 0)} | `{dn_str}` | `{cov_s}` | {t_s} | {note[:120]} |"
+            f"| `{r['book_id']}` | `{ver_label}` | `{r['status']}` | {r.get('timelines_archived', 0)} | `{dn_str}` | `{cov_s}` | {t_s} | {note[:120]} |"
         )
     with open(path, "a", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
@@ -409,17 +445,21 @@ def main() -> int:
 
         book_rows: list[dict[str, Any]] = []
         ok_by_book_id: dict[str, list[tuple[int, dict[str, Any], Path, Path]]] = {}
+        ok_text_only_by_bid: dict[str, tuple[dict[str, Any], Path]] = {}
         overwritten_keys_by_bk: dict[str, list[str]] = {}
 
         for it in plan_items:
             bk = it["book_key"]
             bid = it["book_id"]
-            av = it["audio_version"]
+            av = str(it.get("audio_version") or "")
+            it_mode = str(it.get("audio_mode") or "").strip().lower()
+            is_to_item = it_mode == "text_only" or not av.strip()
             res_file = results_dir / bk / "book_result.json"
             if not res_file.is_file():
                 book_rows.append({
                     "book_id": bid,
                     "audio_version": av,
+                    "audio_mode": it_mode or ("text_only" if is_to_item else "book"),
                     "book_key": bk,
                     "status": "failed",
                     "error": "Runner exited without writing book_result.json",
@@ -432,8 +472,13 @@ def main() -> int:
                 overwritten_keys_by_bk[bk] = ovw_keys
             if r_data.get("status") == "ok":
                 b_json_dir = results_dir / bk / "book_json"
-                b_tl_dir = results_dir / bk / "timelines"
-                ok_by_book_id.setdefault(bid, []).append((parse_audio_version_num(av), r_data, b_json_dir, b_tl_dir))
+                r_mode = str(r_data.get("audio_mode") or it_mode).strip().lower()
+                r_av = str(r_data.get("audio_version") or av).strip().lower()
+                if r_mode == "text_only" or not r_av:
+                    ok_text_only_by_bid[bid] = (r_data, b_json_dir)
+                else:
+                    b_tl_dir = results_dir / bk / "timelines"
+                    ok_by_book_id.setdefault(bid, []).append((parse_audio_version_num(r_av), r_data, b_json_dir, b_tl_dir))
             book_rows.append(r_data)
 
         # Guard multi-version v1 rebuild: if planned v1 with overwrite_audio=True failed, do not publish its v2 in the same run
@@ -482,18 +527,36 @@ def main() -> int:
                         r["error"] = f"package_validation_failed: {err_summary}"
                 continue
 
-            should_overwrite_text = any(
+            reused_existing_text = any(bool(r_data.get("reused_existing_text")) for _, r_data, _, _ in versions_sorted)
+            should_overwrite_text = (not reused_existing_text) and any(
                 bool(r_data.get("overwrite_audio")) and str(r_data.get("audio_version")) == "v1"
                 for _, r_data, _, _ in versions_sorted
             )
-            existing_text = r2_list_objects(client, priv_bucket, f"{text_prefix}book.json")
+            existing_text = r2_list_objects(client, priv_bucket, text_prefix)
+            pure_meta_obj = json.loads((b_pure_dir / "book.json").read_text(encoding="utf-8"))
+            text_evidence_key = f"{text_prefix}license_evidence.json"
+            text_evidence_obj = _build_text_license_evidence(pure_meta_obj)
+            wbs_key = f"{text_prefix}word_book_sentences.json"
+            wbs_newly_uploaded = False
+
             if f"{text_prefix}book.json" not in existing_text or should_overwrite_text:
                 if should_overwrite_text:
-                    old_text_keys = list(r2_list_objects(client, priv_bucket, text_prefix).keys())
+                    old_text_keys = list(existing_text.keys())
                     if old_text_keys:
                         r2_delete_keys(client, priv_bucket, old_text_keys)
                         print(f"[REWORK] Cleared {len(old_text_keys)} stale object(s) under {text_prefix} before v1 overwrite")
                 r2_upload_directory(client, priv_bucket, b_pure_dir, text_prefix.rstrip("/"), workers=16)
+                r2_put_json(client, priv_bucket, text_evidence_key, text_evidence_obj)
+                print(f"[OK] Archived text license evidence: {text_evidence_key}")
+            else:
+                # 既有纯文本保留（纯文本补音频 v1 或追加 v2/v3）：仅增量补传缺失的 word_book_sentences.json 与存证
+                if wbs_p is not None and wbs_key not in existing_text:
+                    r2_put_file(client, priv_bucket, wbs_key, wbs_p, content_type=JSON_CONTENT_TYPE)
+                    wbs_newly_uploaded = True
+                    print(f"[OK] Uploaded missing word_book_sentences.json for audio backfill: {wbs_key}")
+                if text_evidence_key not in existing_text:
+                    r2_put_json(client, priv_bucket, text_evidence_key, text_evidence_obj)
+                    print(f"[OK] Added missing text license evidence: {text_evidence_key}")
 
             # 2) Per-version isolated archive under books/{bid}/audio_versions/{ver}/
             av_entries_for_manifest: list[dict[str, Any]] = []
@@ -550,12 +613,53 @@ def main() -> int:
                 })
                 audio_manifests_for_zip[av] = av_manifest
 
-            import_manifest_books.append({
+            manifest_entry: dict[str, Any] = {
                 "book_id": bid,
                 "text_prefix": text_prefix,
                 "audio_versions": av_entries_for_manifest,
-            })
+            }
+            if wbs_newly_uploaded:
+                manifest_entry["word_book_sentences_key"] = wbs_key
+            import_manifest_books.append(manifest_entry)
             package_inputs.append((b_pure_dir, wbs_p, audio_manifests_for_zip))
+            validated_book_ids.append(bid)
+
+        # 2.5) Archive plain-text-only books (audio_versions=[], ZERO audio artifacts, still validates + archives license_evidence + uploads covers)
+        for bid in sorted(ok_text_only_by_bid.keys()):
+            if bid in ok_by_book_id:
+                continue
+            r_data, b_json_dir = ok_text_only_by_bid[bid]
+            text_prefix = f"books/{bid}/text/"
+            b_pure_dir = pure_text_root / bid
+            _build_pure_text_dir(b_json_dir, b_pure_dir, wbs_path=None, book_id=bid, job_id=job_id)
+            try:
+                validate_and_collect_book(book_dir=b_pure_dir, sentences_json=None)
+            except Exception as val_exc:
+                err_summary = str(val_exc)
+                package_errors.append(f"{bid}: {err_summary}")
+                print(f"[FAIL] Pre-archive validation rejected plain-text {bid}: {err_summary}")
+                for r in book_rows:
+                    if r.get("book_id") == bid and r.get("status") == "ok":
+                        r["status"] = "failed"
+                        r["error"] = f"package_validation_failed: {err_summary}"
+                continue
+
+            existing_text = r2_list_objects(client, priv_bucket, text_prefix)
+            pure_meta_obj = json.loads((b_pure_dir / "book.json").read_text(encoding="utf-8"))
+            text_evidence_key = f"{text_prefix}license_evidence.json"
+            text_evidence_obj = _build_text_license_evidence(pure_meta_obj)
+            if f"{text_prefix}book.json" not in existing_text:
+                r2_upload_directory(client, priv_bucket, b_pure_dir, text_prefix.rstrip("/"), workers=16)
+            if text_evidence_key not in existing_text:
+                r2_put_json(client, priv_bucket, text_evidence_key, text_evidence_obj)
+                print(f"[OK] Archived plain-text license evidence: {text_evidence_key}")
+
+            import_manifest_books.append({
+                "book_id": bid,
+                "text_prefix": text_prefix,
+                "audio_versions": [],
+            })
+            package_inputs.append((b_pure_dir, None, {}))
             validated_book_ids.append(bid)
 
         # 3) Covers ONLY for validated succeeded books -> ZERO orphan covers!
