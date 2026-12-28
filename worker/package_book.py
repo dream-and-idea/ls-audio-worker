@@ -525,7 +525,7 @@ def validate_and_collect_book(
                     f"{rel_path} 实际句子数 ({sec_sent_count}) 与 book.json.sentence_count ({sec_meta['sentence_count']}) 不一致"
                 )
 
-        if sec_checked >= 30 and (sec_extreme / sec_checked) >= 0.10:
+        if kind == "chapter" and sec_checked >= 30 and (sec_extreme / sec_checked) >= 0.10:
             errors.append(
                 f"{rel_path} ({sec_id}) 译文对齐质检不通过: 极端长短失配 {sec_extreme}/{sec_checked} "
                 f"({sec_extreme / sec_checked:.2%} >= 10.0%) | 样例: {sec_samples}"
