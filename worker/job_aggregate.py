@@ -645,14 +645,30 @@ def main() -> int:
                 continue
 
             existing_text = r2_list_objects(client, priv_bucket, text_prefix)
+            existing_avs = r2_list_objects(client, priv_bucket, f"books/{bid}/audio_versions/")
+            if existing_avs:
+                err_summary = (
+                    f"plain_text_overwrite_blocked_existing_audio_versions: {bid} already has "
+                    f"audio_versions in R2 ({len(existing_avs)} objects); refusing to overwrite text in text_only mode"
+                )
+                package_errors.append(f"{bid}: {err_summary}")
+                print(f"[FAIL] {err_summary}")
+                for r in book_rows:
+                    if r.get("book_id") == bid and r.get("status") == "ok":
+                        r["status"] = "failed"
+                        r["error"] = err_summary
+                continue
+
             pure_meta_obj = json.loads((b_pure_dir / "book.json").read_text(encoding="utf-8"))
             text_evidence_key = f"{text_prefix}license_evidence.json"
             text_evidence_obj = _build_text_license_evidence(pure_meta_obj)
-            if f"{text_prefix}book.json" not in existing_text:
-                r2_upload_directory(client, priv_bucket, b_pure_dir, text_prefix.rstrip("/"), workers=16)
-            if text_evidence_key not in existing_text:
-                r2_put_json(client, priv_bucket, text_evidence_key, text_evidence_obj)
-                print(f"[OK] Archived plain-text license evidence: {text_evidence_key}")
+            if existing_text:
+                stale_text_keys = list(existing_text.keys())
+                r2_delete_keys(client, priv_bucket, stale_text_keys)
+                print(f"[REWORK] Cleared {len(stale_text_keys)} stale object(s) under {text_prefix} before plain-text overwrite")
+            r2_upload_directory(client, priv_bucket, b_pure_dir, text_prefix.rstrip("/"), workers=16)
+            r2_put_json(client, priv_bucket, text_evidence_key, text_evidence_obj)
+            print(f"[OK] Archived plain-text & license evidence: {text_evidence_key}")
 
             import_manifest_books.append({
                 "book_id": bid,
