@@ -6,13 +6,13 @@ Public GitHub Actions worker for cloud audiobook audio processing (FFmpeg adapti
 
 ## Workflow Stages
 
-1. **`prepare`** (1 runner, 30 min cap): verifies Kaggle raw JSON `sha256`, downloads `config/vocab.json`, runs deduplicated `spaCy` sentence extraction, and emits an LPT-sorted Matrix.
-2. **`process-audio`** (up to **20 runners × 4 vCPU = 80 vCPU**, `timeout-minutes: 330`, `fail-fast: false`):
+1. **`prepare`** (1 runner): verifies Kaggle raw JSON `sha256`, downloads `config/vocab.json`, runs deduplicated `spaCy` sentence extraction, and emits an LPT-sorted Matrix.
+2. **`process-audio`** (up to **20 runners × 4 vCPU = 80 vCPU**, `fail-fast: false`, no artificial soft timeout cap — uses GitHub Actions native 6h limit):
    - Strict **1 runner = 1 `book_id__vN`**;
    - Uses `/dev/shm` RAM disk (auto-fallback to SSD `/tmp`);
    - Adaptive zero-harm denoise: pristine studio recordings (`nf <= -55 dBFS` or `snr >= 40 dB && nf <= -50 dBFS`) skip `afftdn` completely (`highpass=f=80` only); light noise uses `afftdn=nr=6:tn=1`; moderate noise uses `afftdn=nr=10:tn=1`;
    - Atomic book-level pass gate before uploading `.m4a` **only** to `R2_STATIC_BUCKET_NAME` (compact `.timeline.json` files are kept strictly in private `R2_PRIVATE_BUCKET_NAME` to protect GPU alignment outputs).
-3. **`aggregate`** (`if: always()`, 45 min cap): splits canonical pure text (`books/<book_id>/text/`) and per-version archives (`books/<book_id>/audio_versions/<ver>/`), transfers covers from private R2 to static R2 **only for succeeded books** (zero orphan covers), emits `jobs/<job_id>/import_manifest.json` + fallback `<job_id>_books.zip` + `summary.json`, optionally sends an HMAC-SHA256 webhook to `LS_INTL`, and cleans `staging/<job_id>/` when 100% succeeded.
+3. **`aggregate`** (`if: always()`): splits canonical pure text (`books/<book_id>/text/`) and per-version archives (`books/<book_id>/audio_versions/<ver>/`), transfers covers from private R2 to static R2 **only for succeeded books** (zero orphan covers), emits `jobs/<job_id>/import_manifest.json` + fallback `<job_id>_books.zip` + `summary.json`, optionally sends an HMAC-SHA256 webhook to `LS_INTL`, and cleans `staging/<job_id>/` when 100% succeeded.
 
 ## Required GitHub Actions Secrets
 

@@ -39,7 +39,6 @@ env:
 jobs:
   discover:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
     container:
       image: ghcr.io/${{ github.repository_owner }}/ls-audio-worker:latest
     outputs:
@@ -55,7 +54,6 @@ jobs:
     needs: discover
     if: needs.discover.outputs.has_items == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     container:
       image: ghcr.io/${{ github.repository_owner }}/ls-audio-worker:latest
     strategy:
@@ -85,7 +83,6 @@ jobs:
     needs: [discover, refresh-book]
     if: always() && needs.discover.result == 'success' && needs.discover.outputs.has_items == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
     container:
       image: ghcr.io/${{ github.repository_owner }}/ls-audio-worker:latest
     env:
