@@ -733,7 +733,17 @@ def render_chapter_from_raw_sources(
     if tmp_master_final is not None:
         tmp_master_final.parent.mkdir(parents=True, exist_ok=True)
     th = str(max(1, threads))
-    td_base = str(scratch_root or pick_scratch_root())
+    est_wav_bytes = int(max(0.0, est_dur_s) * sample_rate * 2)
+    need_scratch_bytes = max(1_500_000_000, int(est_wav_bytes * 3.5) + 512_000_000)
+    if scratch_root is not None:
+        try:
+            td_base_path = Path(scratch_root) if shutil.disk_usage(scratch_root).free >= need_scratch_bytes else Path(tempfile.gettempdir())
+        except OSError:
+            td_base_path = pick_scratch_root(min_free_bytes=need_scratch_bytes)
+    else:
+        td_base_path = pick_scratch_root(min_free_bytes=need_scratch_bytes)
+    td_base = str(td_base_path)
+    probe_timeout = min(timeout, max(180.0, est_dur_s * 0.25))
 
     try:
         with tempfile.TemporaryDirectory(prefix="bp_ch_", dir=td_base) as td:
@@ -869,7 +879,7 @@ def render_chapter_from_raw_sources(
                 return False, f"Loudnorm failed: {norm_msg}", 0, denoise_info
 
             # Step 3: Strict compliance check + linear gain/limiter recovery if high crest-factor chapter drifted
-            m = probe_audio_metrics(tmp_out, ffmpeg_bin=ffm, ffprobe_bin=ffp, threads=threads, timeout=180.0)
+            m = probe_audio_metrics(tmp_out, ffmpeg_bin=ffm, ffprobe_bin=ffp, threads=threads, timeout=probe_timeout)
             best_m: AudioMetrics | None = None
             best_dist = float("inf")
 
@@ -903,7 +913,7 @@ def render_chapter_from_raw_sources(
                         ffmpeg_bin=ffm,
                         ffprobe_bin=ffp,
                         threads=threads,
-                        timeout=180.0,
+                        timeout=probe_timeout,
                         known_duration_sec=wav_dur_sec,
                         skip_ffprobe=True,
                     )
@@ -958,7 +968,7 @@ def render_chapter_from_raw_sources(
                         pf = subprocess.run(fix_cmd, capture_output=True, timeout=timeout, shell=False)
                         if pf.returncode != 0 or not tmp_out.is_file():
                             break
-                        m = probe_audio_metrics(tmp_out, ffmpeg_bin=ffm, ffprobe_bin=ffp, threads=threads, timeout=180.0)
+                        m = probe_audio_metrics(tmp_out, ffmpeg_bin=ffm, ffprobe_bin=ffp, threads=threads, timeout=probe_timeout)
                         _maybe_save_best(m)
                         if is_audio_compliant(
                             m,
@@ -1022,7 +1032,7 @@ def render_chapter_from_raw_sources(
                             ]
                         ps = subprocess.run(safe_cmd, capture_output=True, timeout=timeout, shell=False)
                         if ps.returncode == 0 and safe_tmp_out.is_file() and safe_tmp_out.stat().st_size > 0:
-                            safe_m = probe_audio_metrics(safe_tmp_out, ffmpeg_bin=ffm, ffprobe_bin=ffp, threads=threads, timeout=180.0)
+                            safe_m = probe_audio_metrics(safe_tmp_out, ffmpeg_bin=ffm, ffprobe_bin=ffp, threads=threads, timeout=probe_timeout)
                             if safe_m.codec == "aac" and safe_m.duration_sec is not None and safe_m.duration_sec > 0:
                                 os.replace(safe_tmp_out, tmp_out)
                                 if safe_tmp_master is not None and tmp_master_final is not None and safe_tmp_master.is_file():

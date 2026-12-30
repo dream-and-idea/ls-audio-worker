@@ -1813,7 +1813,7 @@ def stage_chapter_audios(
                     seg_paths,
                     task["dst"],
                     master_wav_out=master_wav,
-                    scratch_root=pick_scratch_root(),
+                    scratch_root=None,
                     ffmpeg_bin=ffmpeg_bin,
                     ffprobe_bin=ffprobe_bin,
                     threads=1,
@@ -2210,7 +2210,12 @@ def run_prepare_audio_for_book(
         out_sent_dir = r2_media_dir / "book_sentence_audio" / book_id / ver
         out_sent_dir.mkdir(parents=True, exist_ok=True)
 
-        with tempfile.TemporaryDirectory(prefix=f"bp_master_{book_id}_", dir=str(pick_scratch_root())) as master_td_s:
+        max_ch_dur_ms = max(
+            (int(c.get("duration_ms") or 0) for c in (book_meta.get("chapters") or []) if isinstance(c, dict)),
+            default=0,
+        )
+        master_need_bytes = max(2_500_000_000, int((max_ch_dur_ms / 1000.0) * BOOK_SAMPLE_RATE * 2 * 4.5))
+        with tempfile.TemporaryDirectory(prefix=f"bp_master_{book_id}_", dir=str(pick_scratch_root(min_free_bytes=master_need_bytes))) as master_td_s:
             master_td = Path(master_td_s)
             stream_lock = threading.Lock()
             streamed_sids: set[str] = set()
