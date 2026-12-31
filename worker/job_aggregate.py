@@ -67,7 +67,7 @@ _STRIP_BOOK_KEYS = {
     "has_audio", "reuse_existing_text", "reused_existing_text", "skip_translate",
 }
 _STRIP_SECTION_KEYS = {
-    "duration_ms", "trim_segments", "trim_start_ms", "trim_end_ms",
+    "duration_ms", "trim_segments", "trim_start_ms", "trim_end_ms", "seam_cuts",
     "audio_file", "audio_url", "source_audio", "source_audio_url",
     "has_audio", "alignment_stats", "word_match_ratio", "raw_duration_ms", "low_quality",
 }

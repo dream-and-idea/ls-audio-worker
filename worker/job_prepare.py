@@ -220,6 +220,7 @@ def main() -> int:
                 mi = m_lookup.get((bid, av))
                 est_sec = _estimate_book_duration_sec(bd, mi)
                 overwrite_audio = bool((mi or {}).get("overwrite_audio", False)) or (os.getenv("FORCE_OVERWRITE", "").lower() == "true")
+                reused_existing_text = bool(m.get("reused_existing_text") or (mi or {}).get("reused_existing_text"))
                 audio_meta_by_key[book_key] = _extract_audio_meta(m, mi)
                 entry = {
                     "book_id": bid,
@@ -230,6 +231,7 @@ def main() -> int:
                     "dir_name": bd.name,
                     "estimated_duration_sec": est_sec,
                     "overwrite_audio": overwrite_audio,
+                    "reused_existing_text": reused_existing_text,
                 }
             all_candidates.append(entry)
             try:
@@ -296,7 +298,7 @@ def main() -> int:
         rebuilding_v1_bids = {
             it["book_id"]
             for it in all_candidates
-            if it["audio_version"] == "v1" and it["overwrite_audio"]
+            if it["audio_version"] == "v1" and it["overwrite_audio"] and not it.get("reused_existing_text")
         }
         failed_v1_rebuild_bids = rebuilding_v1_bids - {
             it["book_id"]

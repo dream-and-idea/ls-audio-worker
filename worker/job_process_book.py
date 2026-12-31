@@ -166,8 +166,110 @@ def _export_book_timelines(
     return timeline_count, manifest_rows
 
 
+def _audit_book_seams(book_dir: Path, hole_threshold_ms: int = 10_000) -> dict[str, Any]:
+    """Audit internal seams on multi-part chapters (len(trim_segments) >= 2).
+
+    Flags any internal seam where final word timestamps exhibit:
+      - an unaligned gap > hole_threshold_ms straddling the seam (±500ms), or
+      - a single word stretched > hole_threshold_ms across the seam (±500ms).
+    """
+    meta = read_book_meta(book_dir)
+    multi_part_chapters = 0
+    total_seams = 0
+    leaked_seams: list[dict[str, Any]] = []
+    chapter_rows: list[dict[str, Any]] = []
+
+    for item in (meta.get("chapters") or []):
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("chapter_id") or "").strip()
+        rel = str(item.get("json_file") or "").strip()
+        if not cid or not rel:
+            continue
+        jp = book_dir / Path(*rel.replace("\\", "/").split("/"))
+        if not jp.is_file():
+            continue
+        ch_data = json.loads(jp.read_text(encoding="utf-8"))
+        trim_segments = ch_data.get("trim_segments")
+        if not isinstance(trim_segments, list) or len(trim_segments) < 2:
+            continue
+
+        multi_part_chapters += 1
+        seam_offsets_ms: list[int] = []
+        cum_ms = 0
+        for sg in trim_segments[:-1]:
+            if not isinstance(sg, dict):
+                continue
+            dur = max(0, int(sg.get("end_ms", 0)) - int(sg.get("start_ms", 0)))
+            cum_ms += dur
+            seam_offsets_ms.append(cum_ms)
+        total_seams += len(seam_offsets_ms)
+
+        words: list[tuple[int, int, str]] = []
+        for p in ch_data.get("paragraphs") or []:
+            if not isinstance(p, dict):
+                continue
+            for s in p.get("sentences") or []:
+                if not isinstance(s, dict):
+                    continue
+                for w in s.get("words") or []:
+                    if not isinstance(w, dict):
+                        continue
+                    ws, we = w.get("s"), w.get("e")
+                    if isinstance(ws, int) and isinstance(we, int):
+                        words.append((ws, we, str(w.get("t") or "")))
+        words.sort(key=lambda x: (x[0], x[1]))
+
+        ch_leaks: list[dict[str, Any]] = []
+        for seam_idx, seam_ms in enumerate(seam_offsets_ms):
+            for i, (ws, we, wt) in enumerate(words):
+                if ws <= seam_ms + 500 and we >= seam_ms - 500 and (we - ws) > hole_threshold_ms:
+                    leak = {
+                        "chapter_id": cid,
+                        "seam_index": seam_idx,
+                        "seam_ms": seam_ms,
+                        "kind": "stretched_word",
+                        "hole_ms": we - ws,
+                        "detail": f"word={wt!r} [{ws},{we}]",
+                    }
+                    ch_leaks.append(leak)
+                    leaked_seams.append(leak)
+                    break
+                if i + 1 < len(words):
+                    ns, _ne, nt = words[i + 1]
+                    if we <= seam_ms + 500 and ns >= seam_ms - 500 and (ns - we) > hole_threshold_ms:
+                        leak = {
+                            "chapter_id": cid,
+                            "seam_index": seam_idx,
+                            "seam_ms": seam_ms,
+                            "kind": "gap",
+                            "hole_ms": ns - we,
+                            "detail": f"{wt!r}->{nt!r} [{we},{ns}]",
+                        }
+                        ch_leaks.append(leak)
+                        leaked_seams.append(leak)
+                        break
+
+        chapter_rows.append({
+            "chapter_id": cid,
+            "segment_count": len(trim_segments),
+            "seam_offsets_ms": seam_offsets_ms,
+            "seam_cuts": list(ch_data.get("seam_cuts") or []),
+            "leaked_seams": ch_leaks,
+        })
+
+    return {
+        "hole_threshold_ms": hole_threshold_ms,
+        "multi_part_chapters": multi_part_chapters,
+        "total_seams": total_seams,
+        "leaked_seams": leaked_seams,
+        "chapters": chapter_rows,
+    }
+
+
 def main() -> int:
     t0 = time.monotonic()
+    seam_audit: dict[str, Any] | None = None
     job_id = os.environ["JOB_ID"].strip()
     book_id = os.environ["BOOK_ID"].strip()
     audio_version = normalize_book_audio_version(os.environ.get("AUDIO_VERSION", "v1"))
@@ -275,6 +377,19 @@ def main() -> int:
                 target_dir, book_id, audio_version, timeline_dir
             )
 
+            # 4.6 Regression gate: block multi-part chapters with >10s unaligned seam holes before public upload
+            seam_audit = _audit_book_seams(target_dir, hole_threshold_ms=10_000)
+            if seam_audit["multi_part_chapters"] > 0:
+                print(
+                    f"[SeamAudit] {book_key}: multi_part_chapters={seam_audit['multi_part_chapters']} "
+                    f"total_seams={seam_audit['total_seams']} leaked={len(seam_audit['leaked_seams'])}"
+                )
+            if seam_audit["leaked_seams"]:
+                leaks = seam_audit["leaked_seams"]
+                raise RuntimeError(
+                    f"Seam audit gate blocked {book_key}: {len(leaks)} internal seam hole(s) > 10s detected: {leaks[:3]}"
+                )
+
             # Collect produced .m4a files ONLY (never upload .timeline.json to public static bucket)
             upload_items: list[tuple[str, Path, str]] = []
             for p in sorted(media_dir.rglob("*.m4a")):
@@ -340,6 +455,7 @@ def main() -> int:
                 "overwritten_keys": overwritten_keys,
                 "denoise_stats": ch_res.denoise_stats,
                 "chapter_metrics": ch_res.chapter_metrics,
+                "seam_audit": seam_audit,
                 "audio_sec": audio_sec,
                 "upload_sec": up_sec,
                 "total_sec": round(time.monotonic() - t0, 2),
@@ -351,20 +467,23 @@ def main() -> int:
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
         print(f"[FAIL] {book_key}: {err_msg}", file=sys.stderr)
+        fail_payload: dict[str, Any] = {
+            "book_id": book_id,
+            "audio_version": audio_version,
+            "book_key": book_key,
+            "dir_name": dir_name,
+            "status": "failed",
+            "error": err_msg,
+            "total_sec": round(time.monotonic() - t0, 2),
+        }
+        if seam_audit is not None:
+            fail_payload["seam_audit"] = seam_audit
         _write_result(
             client,
             priv_bucket,
             job_id,
             book_key,
-            {
-                "book_id": book_id,
-                "audio_version": audio_version,
-                "book_key": book_key,
-                "dir_name": dir_name,
-                "status": "failed",
-                "error": err_msg,
-                "total_sec": round(time.monotonic() - t0, 2),
-            },
+            fail_payload,
         )
         return 1
 
