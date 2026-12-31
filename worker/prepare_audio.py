@@ -1287,12 +1287,14 @@ def _slice_one_from_master_wav(
     if not master_wav.is_file():
         return "fail", f"missing_master_wav:{master_wav}"
     if spec.end_ms <= spec.start_ms:
-        return "fail", f"invalid_duration:{spec.start_ms}..{spec.end_ms}"
+        print(f"[WARN] [{spec.book_id}] 跳过零时长未朗读例句 {spec.sentence_id} ({spec.start_ms}..{spec.end_ms})")
+        return "skipped", f"zero_duration:{spec.start_ms}..{spec.end_ms}"
 
     clip_start_ms, clip_end_ms = _compute_clip_window_ms(spec)
     clip_dur_s = (clip_end_ms - clip_start_ms) / 1000.0
     if clip_dur_s <= 0.05:
-        return "fail", f"clip_too_short:{clip_start_ms}..{clip_end_ms}"
+        print(f"[WARN] [{spec.book_id}] 跳过过短未朗读例句 {spec.sentence_id} ({clip_start_ms}..{clip_end_ms})")
+        return "skipped", f"clip_too_short:{clip_start_ms}..{clip_end_ms}"
 
     try:
         pcm_f32, sr = _read_pcm_window_with_fade(master_wav, clip_start_ms, clip_end_ms)
